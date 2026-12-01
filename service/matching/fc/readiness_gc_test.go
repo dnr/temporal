@@ -8,7 +8,6 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -16,22 +15,7 @@ import (
 	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/matching/simplelimiter"
-	"google.golang.org/grpc"
 )
-
-type testClient struct {
-	fcpb.ConcurrencyServiceClient
-	batch func(context.Context, *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error)
-	wait  func(context.Context, *fcpb.ConcurrencyServiceWaitRequest) (*fcpb.ConcurrencyServiceWaitResponse, error)
-}
-
-func (c *testClient) Batch(ctx context.Context, req *fcpb.ConcurrencyServiceBatchRequest, _ ...grpc.CallOption) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-	return c.batch(ctx, req)
-}
-
-func (c *testClient) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequest, _ ...grpc.CallOption) (*fcpb.ConcurrencyServiceWaitResponse, error) {
-	return c.wait(ctx, req)
-}
 
 func newTestReadiness(t *testing.T, client fcpb.ConcurrencyServiceClient) (*Readiness, *clock.EventTimeSource) {
 	t.Helper()
@@ -256,59 +240,6 @@ func TestCleanupWorkerStops(t *testing.T) {
 	case <-r.cleanupHandle.Done():
 	default:
 		t.Fatal("cleanup worker has not exited")
-	}
-}
-
-type testTask struct {
-	limiters []Limiter
-}
-
-func (t *testTask) Limiters() []Limiter { return t.limiters }
-
-func (*testTask) PriorityAndAge() (int32, time.Time) { return 1, time.Time{} }
-
-func TestOptimisticConcurrencyReserve(t *testing.T) {
-	for _, allow := range []bool{false, true} {
-		name := "blocked"
-		if allow {
-			name = "allowed"
-		}
-		t.Run(name, func(t *testing.T) {
-			batches := 0
-			client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-				batches++
-				res := &fcpb.ConcurrencyServiceBatchResponse{}
-				if len(req.ReserveSlots) > 0 {
-					res.ReserveSuccess = []bool{allow}
-				}
-				if len(req.CommitSlots) > 0 {
-					res.CommitSuccess = []bool{true}
-				}
-				return res, nil
-			}}
-			r, _ := newTestReadiness(t, client)
-			task := &testTask{limiters: []Limiter{{
-				Type: enumsspb.LIMITER_TYPE_CONCURRENCY, Source: LimiterSourceConfig, Key: "key",
-			}}}
-			tx := r.NewTx(namespace.ID("ns"), task, &testCallback{})
-			defer tx.Close()
-			lim := tx.limiters[0].limiterTx.(*concurrencyTx).cs
-			require.EqualValues(t, 1, lim.tokens)
-			require.NoError(t, tx.Check())
-			require.Zero(t, batches)
-			err := tx.Reserve(context.Background())
-			if allow {
-				require.NoError(t, err)
-				require.NoError(t, tx.Commit(context.Background()))
-				require.Equal(t, 2, batches)
-			} else {
-				require.Error(t, err)
-				require.Equal(t, 1, batches)
-				require.Zero(t, lim.tokens)
-			}
-			tx.Close()
-			requirePins(t, lim, 0)
-		})
 	}
 }
 

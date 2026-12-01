@@ -94,9 +94,10 @@ func (cs *concurrencyState) check(cb ReadinessCallback, pri wakePriority) (token
 }
 
 func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
-	cs.rs.update(cs, notifyAsync, func() error {
+	_ = cs.rs.update(cs, notifyAsync, func() error {
 		if tokensSeq == cs.tokensSeq {
 			// this could theoretically go over the limit but it doesn't matter here
+			// because this is just a hint, the actual limit is enforced on the server side.
 			cs.tokens++
 		}
 		return nil
@@ -197,7 +198,7 @@ func (cs *concurrencyState) reportWaitResponse(gen int64, wakeTokens int32, mode
 
 // updateTokensLocked returns false if gen is older than our current state.
 func (cs *concurrencyState) updateTokensLocked(gen int64, tokens int32) bool {
-	if gen < cs.generation {
+	if gen < cs.generation || tokens < 0 {
 		return false
 	}
 	cs.generation = gen
@@ -255,8 +256,6 @@ func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {
 	// Wait result will be reported back through reportWaitResponse
 	cs.pins++
 	go cs.callWait(ctx)
-
-	return
 }
 
 func (cs *concurrencyState) makeWaitRequest() *fcpb.ConcurrencyServiceWaitRequest {
@@ -290,7 +289,7 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 		req := cs.makeWaitRequest()
 		if req == nil {
 			// maybe race with canceling context
-			util.InterruptibleSleep(ctx, retrier.NextBackOff(nil))
+			_ = util.InterruptibleSleep(ctx, retrier.NextBackOff(nil))
 			continue
 		}
 		res, err := cs.rs.r.concurrencyServiceClient.Wait(ctx, req)
@@ -303,7 +302,7 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 			}, nil
 		}
 		if err != nil {
-			util.InterruptibleSleep(ctx, retrier.NextBackOff(err))
+			_ = util.InterruptibleSleep(ctx, retrier.NextBackOff(err))
 			continue
 		}
 		retrier.Reset()

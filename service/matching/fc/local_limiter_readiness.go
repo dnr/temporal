@@ -77,7 +77,7 @@ func (lls *localLimiterState) check(config simplelimiter.Params, cb ReadinessCal
 }
 
 func (lls *localLimiterState) cancelCheck() {
-	lls.rs.update(lls, notifyAsync, func() error {
+	_ = lls.rs.update(lls, notifyAsync, func() error {
 		now := lls.now()
 		// return the token
 		lls.lim = lls.lim.Consume(lls.params, now, -1)
@@ -115,12 +115,11 @@ func (lls *localLimiterState) syncLocked(rsu *readinessSyncUpdate) {
 		lls.pins++
 		lls.tmr = lls.rs.r.timeSource.AfterFunc(delay, lls.onTimer)
 	}
-	return
 }
 
 func (lls *localLimiterState) onTimer() {
 	defer lls.unpin()
-	lls.rs.update(lls, notifySync, func() error { return nil })
+	_ = lls.rs.update(lls, notifySync, func() error { return nil })
 }
 
 func (lls *localLimiterState) droppableLocked(params gcParameters) bool {

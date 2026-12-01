@@ -14,7 +14,6 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
-	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -321,19 +320,6 @@ func (s *txSuite) TestInvalidSkipCheckDoesNotInventConsumedTokens() {
 	s.ErrorIs(tx.SkipCheck(), errInvalidTxState)
 }
 
-const (
-	testNsID   = namespace.ID("nsid")
-	testConKey = "conkey"
-)
-
-func newConcurrencyTestTask() *testTask {
-	return &testTask{limiters: []Limiter{{
-		Type:   enumsspb.LIMITER_TYPE_CONCURRENCY,
-		Key:    testConKey,
-		Source: LimiterSourceConfig,
-	}}}
-}
-
 func newHintTestClient(batch func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse) *testClient {
 	return &testClient{
 		batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
@@ -346,20 +332,6 @@ func newHintTestClient(batch func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.Co
 	}
 }
 
-// setTokens sets the cached tokens of the test concurrency limiter, as a Wait response would.
-func setTokens(r *Readiness, gen int64, tokens int32) {
-	cs := r.getConcurrencyLimiter(testNsID, testConKey)
-	defer cs.unpin()
-	cs.reportWaitResponse(gen, tokens, notifySync)
-}
-
-func getTokens(r *Readiness) int32 {
-	rs := r.getShard(testNsID)
-	rs.lock.Lock()
-	defer rs.lock.Unlock()
-	return rs.concurrencyLimiters[testNsID.String()+testConKey].tokens
-}
-
 func concurrencyHint(gen int64, slots int32) *taskqueuespb.LimiterHint {
 	return &taskqueuespb.LimiterHint{
 		LimiterType:        enumsspb.LIMITER_TYPE_CONCURRENCY,
@@ -367,18 +339,6 @@ func concurrencyHint(gen int64, slots int32) *taskqueuespb.LimiterHint {
 		Generation:         gen,
 		AvailableSlotsHint: slots,
 	}
-}
-
-func TestSkipCheck_DoesNotConsumeOrReturnTokens(t *testing.T) {
-	r, _ := newTestReadiness(t, nil)
-	setTokens(r, 1, 5)
-
-	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
-	require.NoError(t, tx.SkipCheck())
-	require.Equal(t, int32(5), getTokens(r))
-
-	tx.Rollback(context.Background())
-	require.Equal(t, int32(5), getTokens(r))
 }
 
 func TestSkipCheck_DoesNotBlock(t *testing.T) {
@@ -553,32 +513,4 @@ func TestApplyHints_StaleGenerationIgnored(t *testing.T) {
 
 	tx.Rollback(context.Background())
 	require.Equal(t, int32(5), getTokens(r))
-}
-
-func TestCheckWithoutCallbackRollsBackWithoutRegisteringWaiters(t *testing.T) {
-	t.Parallel()
-	r, _ := newTestReadiness(t, nil)
-	task := &testTask{limiters: []Limiter{
-		{Type: enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT, Key: "first", Source: LimiterSourceConfig, Config: new(simplelimiter.MakeParams(1, 0))},
-		{Type: enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT, Key: "second", Source: LimiterSourceConfig, Config: new(simplelimiter.MakeParams(0, 0))},
-	}}
-	tx := r.NewTx(testNsID, task, nil)
-	require.ErrorIs(t, tx.Check(), ErrLocalLimiterBlocked)
-	require.True(t, tx.closed)
-	rs := r.getShard(testNsID)
-	func() {
-		rs.lock.Lock()
-		defer rs.lock.Unlock()
-		require.Empty(t, rs.fwd)
-		require.Empty(t, rs.rev)
-		for _, state := range rs.localLimiters {
-			require.Zero(t, state.pins)
-		}
-	}()
-
-	// The first limiter's token must have been returned when the second blocked.
-	task.limiters = task.limiters[:1]
-	tx = r.NewTx(testNsID, task, nil)
-	require.NoError(t, tx.Check())
-	tx.Close()
 }

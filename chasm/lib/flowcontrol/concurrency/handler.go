@@ -71,9 +71,9 @@ type Handler struct {
 	longPollOpts   dynamicconfig.TypedPropertyFn[WaitLongPollOptions]
 	reserveTimeout dynamicconfig.DurationPropertyFn
 	stagedWake     dynamicconfig.TypedPropertyFn[StagedWakeOptions]
-	batchers       *streambatcher.KeyedBatcher[batchKey, batchReq, batchRes]
+	waiterSeed     maphash.Seed
 
-	waiterSeed   maphash.Seed
+	batchers     *streambatcher.KeyedBatcher[batchKey, batchReq, batchRes]
 	waiterShards [numWaiterShards]waiterShard
 }
 

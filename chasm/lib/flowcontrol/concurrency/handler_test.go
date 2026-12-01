@@ -100,51 +100,6 @@ func (tc *testHandlerContext) apply(reqs ...*fcpb.ConcurrencyServiceBatchRequest
 	return tc.handler.applyBatch(tc.key, items)
 }
 
-func TestHandlerWaiterEntries(t *testing.T) {
-	h := NewHandler(log.NewTestLogger(), dynamicconfig.NewNoopCollection())
-	key := batchKey{namespaceID: "namespace", key: "limiter"}
-	otherKey := batchKey{namespaceID: "namespace", key: "other"}
-
-	h.registerWaiter(key, 10, 2)
-	h.registerWaiter(key, 20, 2)
-	h.registerWaiter(key, 20, 1)
-	h.registerWaiter(key, 30, 1)
-	h.registerWaiter(otherKey, 5, 1)
-
-	tests := []struct {
-		wantTokens   int32
-		wantWakeUpTo int64
-		wantWakeAll  bool
-	}{
-		{wantTokens: 1, wantWakeUpTo: 10},
-		{wantTokens: 2, wantWakeUpTo: 10},
-		{wantTokens: 3, wantWakeUpTo: 20},
-		{wantTokens: 5, wantWakeUpTo: 20},
-		{wantTokens: 6, wantWakeAll: true},
-		{wantTokens: 7, wantWakeAll: true},
-	}
-	for _, tt := range tests {
-		wakeUpTo, wakeAll := h.getWakeLevel(key, tt.wantTokens)
-		require.Equal(t, tt.wantWakeUpTo, wakeUpTo)
-		require.Equal(t, tt.wantWakeAll, wakeAll)
-	}
-
-	h.unregisterWaiter(key, 20, 1)
-	wakeUpTo, wakeAll := h.getWakeLevel(key, 5)
-	require.Zero(t, wakeUpTo)
-	require.True(t, wakeAll)
-
-	h.unregisterWaiter(key, 10, 2)
-	h.unregisterWaiter(key, 20, 2)
-	h.unregisterWaiter(key, 30, 1)
-	require.NotContains(t, h.waiterShardFor(key).waiters, key)
-	require.Contains(t, h.waiterShardFor(otherKey).waiters, otherKey)
-
-	wakeUpTo, wakeAll = h.getWakeLevel(key, 1)
-	require.Zero(t, wakeUpTo)
-	require.True(t, wakeAll)
-}
-
 func newBatchTestHandler(t *testing.T, maxItems int) *Handler {
 	t.Helper()
 	opts := streambatcher.BatcherOptions{
@@ -288,6 +243,51 @@ func TestHandlerBatchCanceledLaterCaller(t *testing.T) {
 			ReserveSuccess: []bool{true},
 		}, res.res)
 	})
+}
+
+func TestHandlerWaiterEntries(t *testing.T) {
+	h := NewHandler(log.NewTestLogger(), dynamicconfig.NewNoopCollection())
+	key := batchKey{namespaceID: "namespace", key: "limiter"}
+	otherKey := batchKey{namespaceID: "namespace", key: "other"}
+
+	h.registerWaiter(key, 10, 2)
+	h.registerWaiter(key, 20, 2)
+	h.registerWaiter(key, 20, 1)
+	h.registerWaiter(key, 30, 1)
+	h.registerWaiter(otherKey, 5, 1)
+
+	tests := []struct {
+		wantTokens   int32
+		wantWakeUpTo int64
+		wantWakeAll  bool
+	}{
+		{wantTokens: 1, wantWakeUpTo: 10},
+		{wantTokens: 2, wantWakeUpTo: 10},
+		{wantTokens: 3, wantWakeUpTo: 20},
+		{wantTokens: 5, wantWakeUpTo: 20},
+		{wantTokens: 6, wantWakeAll: true},
+		{wantTokens: 7, wantWakeAll: true},
+	}
+	for _, tt := range tests {
+		wakeUpTo, wakeAll := h.getWakeLevel(key, tt.wantTokens)
+		require.Equal(t, tt.wantWakeUpTo, wakeUpTo)
+		require.Equal(t, tt.wantWakeAll, wakeAll)
+	}
+
+	h.unregisterWaiter(key, 20, 1)
+	wakeUpTo, wakeAll := h.getWakeLevel(key, 5)
+	require.Zero(t, wakeUpTo)
+	require.True(t, wakeAll)
+
+	h.unregisterWaiter(key, 10, 2)
+	h.unregisterWaiter(key, 20, 2)
+	h.unregisterWaiter(key, 30, 1)
+	require.NotContains(t, h.waiterShardFor(key).waiters, key)
+	require.Contains(t, h.waiterShardFor(otherKey).waiters, otherKey)
+
+	wakeUpTo, wakeAll = h.getWakeLevel(key, 1)
+	require.Zero(t, wakeUpTo)
+	require.True(t, wakeAll)
 }
 
 func TestHandlerWaitRetriesWithCurrentGeneration(t *testing.T) {

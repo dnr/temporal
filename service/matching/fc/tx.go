@@ -58,7 +58,10 @@ func (r *Readiness) makeLimiterTx(nsID namespace.ID, task fcTask, lim Limiter) l
 		cs := r.getConcurrencyLimiter(nsID, lim.Key)
 
 		// if config is missing or wrong type, just leave it out
-		config, _ := lim.Config.(*taskqueuepb.ConcurrencyLimit)
+		var config *taskqueuepb.ConcurrencyLimit
+		if v, ok := lim.Config.(*taskqueuepb.ConcurrencyLimit); ok {
+			config = v
+		}
 		pri := makeWakePriority(task.PriorityAndAge())
 
 		return newConcurrencyTx(cs, config, lim.ConfigVersion, pri)
