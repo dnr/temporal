@@ -80,6 +80,17 @@ func userDataWithFairnessKeysRateLimitDefault(
 	}
 }
 
+func TestRateLimitManagerWholeQueueLimitSnapshot(t *testing.T) {
+	t.Parallel()
+	manager := &rateLimitManager{wholeQueueLimit: new(simplelimiter.MakeParams(1, time.Second))}
+	initial := manager.GetWholeQueueLimit()
+	require.Same(t, initial, manager.GetWholeQueueLimit())
+
+	manager.wholeQueueLimit = new(simplelimiter.MakeParams(2, time.Second))
+	require.Same(t, manager.wholeQueueLimit, manager.GetWholeQueueLimit())
+	require.Equal(t, simplelimiter.MakeParams(1, time.Second), *initial)
+}
+
 // Additions to rateLimitManager for use by other unit tests:
 
 func (r *rateLimitManager) UpdateSimpleRateLimitWithBurstForTesting(burstDuration time.Duration) {
