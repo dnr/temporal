@@ -191,6 +191,10 @@ message PartitionScaleInfo {
   bytes backlog_counts = 3;
   // Backlog load balancing config from scaler, in compact8 format.
   int32 backlog_cap = 4;
+  // Identifies the snapshot of backlog_counts. It changes (increases) whenever the root
+  // updates backlog_counts. Clients use it to merge backlog_counts with more recent
+  // self-reported backlog counts from individual partitions.
+  sfixed64 backlog_stamp = 5;
 
   // version identifies a specific version of the scale state, which changes when the target
   // number of partitions (i.e. the write count) changes. It may not change for other changes
@@ -209,6 +213,21 @@ message ClientPartitionCounts {
   bytes backlog_count = 3;
   // Backlog load balancing config from scaler, in compact8 format.
   int32 backlog_cap = 4;
+  // See PartitionScaleInfo.backlog_stamp. Zero if the server doesn't send stamps.
+  sfixed64 backlog_stamp = 5;
+  // The responding partition's own backlog count. This is generally more recent than the
+  // corresponding entry in backlog_count. Only sent in trailers (server -> client).
+  PartitionSelfBacklog self_backlog = 6;
+}
+
+// PartitionSelfBacklog is a partition's report of its own backlog count.
+message PartitionSelfBacklog {
+  int32 partition_id = 1;
+  // Backlog count in compact8 format.
+  int32 backlog_count = 2;
+  // When backlog_count was sampled, in unix nanos. Clients compare this to backlog_stamp to
+  // decide which is more recent.
+  sfixed64 sample_time = 3;
 }
 
 // LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.

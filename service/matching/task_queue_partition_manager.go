@@ -58,6 +58,15 @@ var (
 
 const defaultTaskDispatchRPS = 100000.0
 
+// selfBacklogRefreshInterval limits how often a partition recomputes its self-reported
+// backlog count for partition count trailers.
+const selfBacklogRefreshInterval = time.Second
+
+type selfBacklogSample struct {
+	at    time.Time
+	count number.Compact8
+}
+
 type (
 	// Represents a single partition of a (user-level) Task Queue in memory state. Under the hood, each Task Queue
 	// partition is made of one or more DB-level queues. There is always a default DB queue. For
@@ -101,6 +110,9 @@ type (
 		rateLimitManager *rateLimitManager
 
 		scaleManager *scaleManager
+
+		// selfBacklog caches this partition's own backlog count for partition count trailers.
+		selfBacklog atomic.Pointer[selfBacklogSample]
 
 		// loadTime tracks when this partition manager was started, used to prevent
 		// false positives in the no-recent-poller metric for newly loaded queues
@@ -421,12 +433,82 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 		Write:        scaleInfo.GetWrite(),
 		BacklogCap:   number.Compact8(scaleInfo.GetBacklogCap()),
 		BacklogCount: []byte(scaleInfo.GetBacklogCounts()),
-	}.SetTrailer(ctx)
+		BacklogStamp: scaleInfo.GetBacklogStamp(),
+	}.SetTrailer(ctx, pm.selfBacklogForTrailer(scaleInfo))
 	if err != nil {
 		// TODO(dp): this is very noisy in unit tests, figure out how to log it only in non-test
 		pm.throttledLogger.Debug("error setting partition count trailer", tag.Error(err))
 	}
 }
+
+// selfBacklogForTrailer returns this partition's own backlog count to include in the
+// partition count trailer, or nil if it shouldn't be included. Clients use it to keep their
+// view of backlog counts fresher than the root's periodic updates. It's recomputed at most
+// once per selfBacklogRefreshInterval.
+func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqueuespb.PartitionScaleInfo) *matching.SelfBacklog {
+	normal, ok := pm.partition.(*tqid.NormalPartition)
+	if !ok || scaleInfo.GetBacklogStamp() == 0 || normal.PartitionId() >= int(scaleInfo.GetRead()) {
+		// not a normal partition, root isn't tracking backlog counts, or out of range
+		return nil
+	}
+
+	now := pm.engine.timeSource.Now()
+	sample := pm.selfBacklog.Load()
+	if sample == nil || now.Sub(sample.at) >= selfBacklogRefreshInterval {
+		total, ok := pm.totalBacklogCount()
+		if !ok {
+			return nil
+		}
+		var prev number.Compact8
+		if sample != nil {
+			prev = sample.count
+		}
+		newSample := &selfBacklogSample{at: now, count: number.UpdateCompact8(total, prev)}
+		// if we lose a race, another caller just stored an equally fresh sample; either is fine
+		pm.selfBacklog.CompareAndSwap(sample, newSample)
+		sample = newSample
+	}
+	return &matching.SelfBacklog{
+		PartitionID:  int32(normal.PartitionId()),
+		BacklogCount: sample.count,
+		SampleTime:   sample.at.UnixNano(),
+	}
+}
+
+// totalBacklogCount returns the approximate backlog count summed over the loaded physical
+// queues of this partition. This should match how the root computes backlog counts (see
+// totalBacklogFromDescribeResponse). ok is false if the default queue isn't initialized.
+func (pm *taskQueuePartitionManagerImpl) totalBacklogCount() (total int64, ok bool) {
+	dbq, err := pm.defaultQueueFuture.GetIfReady()
+	if err != nil || dbq == nil || !physicalQueueInitialized(dbq) {
+		return 0, false
+	}
+	queues := []physicalTaskQueueManager{dbq}
+	pm.versionedQueuesLock.RLock()
+	for _, vq := range pm.versionedQueues {
+		queues = append(queues, vq)
+	}
+	pm.versionedQueuesLock.RUnlock()
+
+	for _, q := range queues {
+		for _, st := range q.GetInternalTaskQueueStatus() {
+			total += st.GetApproximateBacklogCount()
+		}
+	}
+	return total, true
+}
+
+// physicalQueueInitialized returns true if q has finished initializing, without blocking.
+func physicalQueueInitialized(q physicalTaskQueueManager) bool {
+	// Futures check readiness before the context, so this doesn't block.
+	return q.WaitUntilInitialized(canceledContext) == nil
+}
+
+var canceledContext = func() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}()
 
 func (pm *taskQueuePartitionManagerImpl) GetRateLimitManager() *rateLimitManager {
 	return pm.rateLimitManager

@@ -102,6 +102,39 @@ func (c *partitionCache) put(key string, pc PartitionCounts) {
 	c.shards[c.shardFromKey(key)].put(key, pc)
 }
 
+// merge merges counts from a trailer (and optionally a self-report) into the cached value for
+// key (see PartitionCounts.mergeTrailer), and returns the new value.
+func (c *partitionCache) merge(key string, t PartitionCounts, self *SelfBacklog) PartitionCounts {
+	return c.shards[c.shardFromKey(key)].merge(key, t, self)
+}
+
+func (s *partitionCacheShard) merge(key string, t PartitionCounts, self *SelfBacklog) PartitionCounts {
+	// fast path: most trailers don't change anything
+	s.lock.RLock()
+	cur, inActive := s.active[key]
+	s.lock.RUnlock()
+	merged := cur.mergeTrailer(t, self)
+	if inActive && merged.Equal(cur) {
+		return cur
+	}
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	cur, ok := s.active[key]
+	if !ok {
+		cur = s.prev[key]
+	}
+	merged = cur.mergeTrailer(t, self)
+	if merged.Valid() {
+		s.active[key] = merged
+	} else {
+		// invalid PartitionCounts means disable this mechanism, so remove this key entirely
+		delete(s.active, key)
+	}
+	delete(s.prev, key)
+	return merged
+}
+
 func (s *partitionCacheShard) lookup(key string) PartitionCounts {
 	s.lock.RLock()
 	if pc, ok := s.active[key]; ok {

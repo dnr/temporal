@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/number"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -573,6 +574,55 @@ func TestDescribeSkipMarkAlive(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pm.Describe(context.Background(), buildIDs, false, false, false, true, false)
 	require.NoError(t, err)
+}
+
+func TestSelfBacklogForTrailer(t *testing.T) {
+	controller := gomock.NewController(t)
+	defaultQueue := NewMockphysicalTaskQueueManager(controller)
+	versionedQueue := NewMockphysicalTaskQueueManager(controller)
+	var defaultBacklog atomic.Int64
+	defaultQueue.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil).AnyTimes()
+	defaultQueue.EXPECT().GetInternalTaskQueueStatus().DoAndReturn(func() []*taskqueuespb.InternalTaskQueueStatus {
+		return []*taskqueuespb.InternalTaskQueueStatus{
+			{ApproximateBacklogCount: defaultBacklog.Load()},
+			{ApproximateBacklogCount: 100},
+		}
+	}).AnyTimes()
+	versionedQueue.EXPECT().GetInternalTaskQueueStatus().Return([]*taskqueuespb.InternalTaskQueueStatus{
+		{ApproximateBacklogCount: 50},
+	}).AnyTimes()
+
+	ts := clock.NewEventTimeSource()
+	newPM := func(partitionID int) *taskQueuePartitionManagerImpl {
+		f := future.NewFuture[physicalTaskQueueManager]()
+		f.Set(defaultQueue, nil)
+		return &taskQueuePartitionManagerImpl{
+			engine:             &matchingEngineImpl{timeSource: ts},
+			partition:          newTestTaskQueue(namespaceID, taskQueueName, enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(partitionID),
+			defaultQueueFuture: f,
+			versionedQueues: map[PhysicalTaskQueueVersion]physicalTaskQueueManager{
+				{buildId: "b"}: versionedQueue,
+			},
+		}
+	}
+	scaleInfo := &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 4, BacklogStamp: 123}
+
+	pm := newPM(2)
+	defaultBacklog.Store(850)
+	self := pm.selfBacklogForTrailer(scaleInfo)
+	require.NotNil(t, self)
+	require.Equal(t, int32(2), self.PartitionID)
+	require.Equal(t, number.EncodeCompact8(1000), self.BacklogCount, "sums all subqueues and physical queues")
+
+	// cached within the refresh interval
+	defaultBacklog.Store(9850)
+	require.Equal(t, number.EncodeCompact8(1000), pm.selfBacklogForTrailer(scaleInfo).BacklogCount)
+	ts.Advance(selfBacklogRefreshInterval)
+	require.Equal(t, number.EncodeCompact8(10000), pm.selfBacklogForTrailer(scaleInfo).BacklogCount)
+
+	// not sent if the root doesn't send backlog stamps, or out of range
+	require.Nil(t, pm.selfBacklogForTrailer(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 4}))
+	require.Nil(t, newPM(5).selfBacklogForTrailer(scaleInfo))
 }
 
 // activeInternalStatus filters out any draining backlog entries, leaving only

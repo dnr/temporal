@@ -1304,6 +1304,7 @@ func (s *ScaleManagerSuite) TestNoDrainWithBacklog() {
 		MaxTarget:     4,
 		TargetVersion: 0,
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
+		BacklogCounts: []byte{0, 0, 0, 0},
 	}
 	// Partitions report not-drained with no backlog count, so nothing changes.
 	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
@@ -1350,6 +1351,7 @@ func (s *ScaleManagerSuite) TestDrainSkippedDuringBufferTime() {
 		MaxTarget:     4,
 		TargetVersion: 0,
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
+		BacklogCounts: []byte{0, 0, 0, 0},
 	}
 	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
 		Return(&matchingservice.DescribeTaskQueuePartitionResponse{}, nil).AnyTimes()
@@ -1596,14 +1598,50 @@ func (s *ScaleManagerSuite) TestBacklogCountUpdateInMemoryOnly() {
 	s.Equal(int32(2), w.state.Target, "target must not change on a backlog-count update")
 	c500 := number.EncodeCompact8(500)
 	s.Equal([]byte{c500, c500}, w.state.BacklogCounts)
+	s.Equal(s.timeSource.Now().UnixNano(), w.state.BacklogStamp, "new backlog counts get a new stamp")
 	s.Equal(int32(2), bitSet(w.state.BacklogState).len(), "read partitions preserved (no drain)")
 
 	// verify pushed to ephemeral data also
 	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
 		info := latestScaleInfo.Load()
 		require.Equal(t, []byte{c500, c500}, info.BacklogCounts)
+		require.Equal(t, w.state.BacklogStamp, info.BacklogStamp)
 		require.Equal(t, int32(2), info.Write, "target unchanged in pushed info")
 	}, 2*time.Second, time.Millisecond, "no ephemeral push carrying the new backlog counts")
+}
+
+// TestBacklogCountLengthChangeUpdates verifies that when the read count grows, the backlog
+// counts are extended (with a new stamp) even if all the sampled values are unchanged.
+func (s *ScaleManagerSuite) TestBacklogCountLengthChangeUpdates() {
+	s.settings.BackgroundInterval = 50 * time.Millisecond
+	s.settings.DrainBufferTime = time.Hour // disable drain
+
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
+	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
+		Return(backlogDescribeResponse(0, false), nil).AnyTimes()
+
+	writes := make(chan dbWrite, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, sync bool) {
+			writes <- dbWrite{common.CloneProto(state), sync}
+		}).
+		Return(nil)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+
+	initial := &persistencespb.PartitionScaleState{
+		Target:        3,
+		MaxTarget:     3,
+		BacklogState:  bitSet(nil).set(0).set(1).set(2),
+		BacklogCounts: []byte{0, 0}, // from when there were two partitions
+		BacklogStamp:  1000,
+	}
+	s.startManager(4, initial)
+	s.fireBackgroundTimer()
+
+	w := waitRecv(s, writes, "backlog update never wrote")
+	s.Equal([]byte{0, 0, 0}, w.state.BacklogCounts)
+	s.Greater(w.state.BacklogStamp, int64(1000))
 }
 
 // TestNoWriteWhenBacklogUnchanged verifies that when the sampled backlog counts

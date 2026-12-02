@@ -141,6 +141,9 @@ message PartitionScaleState {
   bytes backlog_counts = 5;
   // Backlog load balancing config from scaler, in compact8 format.
   int32 backlog_cap = 6;
+  // Changes (increases) every time backlog_counts changes. See
+  // PartitionScaleInfo.backlog_stamp.
+  sfixed64 backlog_stamp = 7;
 
   // Arbitrary state kept by the scaler implementation.
   // (-- api-linter: core::0146::any=disabled

@@ -3,6 +3,7 @@
 package matching
 
 import (
+	"bytes"
 	"context"
 	"sync/atomic"
 	"time"
@@ -235,6 +236,7 @@ func (sm *scaleManager) callScaler() {
 		prevRead, prevWrite = prevInfo.Read, prevInfo.Write
 		newState.BacklogState = nil
 		newState.BacklogCounts = nil
+		newState.BacklogStamp = 0
 		newState.BacklogCap = 0
 		newState.PrivateScalerState = nil
 	}
@@ -434,7 +436,6 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 	newBacklog := make([]byte, read)
 	// Preserve the last known backlog for partitions whose Describe call fails.
 	copy(newBacklog, prevBacklog)
-	backlogChanged := false
 
 	// check if we should evaluate drain state
 	settings := sm.settings()
@@ -460,7 +461,6 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 			prev = prevBacklog[id]
 		}
 		newBacklog[id] = number.UpdateCompact8(total, prev)
-		backlogChanged = backlogChanged || newBacklog[id] != prev
 
 		// check drain state for partitions in the draining range
 		if checkDrain &&
@@ -471,6 +471,8 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 		}
 	}
 
+	// note this also catches changes in length (when read count changes)
+	backlogChanged := !bytes.Equal(newBacklog, prevBacklog)
 	if !backlogChanged && len(toClear) == 0 {
 		return
 	}
@@ -479,7 +481,10 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 	if newState == nil {
 		newState = &persistencespb.PartitionScaleState{}
 	}
-	newState.BacklogCounts = newBacklog
+	if backlogChanged {
+		newState.BacklogCounts = newBacklog
+		newState.BacklogStamp = sm.nextBacklogStamp(scaleState.GetBacklogStamp())
+	}
 	for _, i := range toClear {
 		newState.BacklogState = bitSet(newState.BacklogState).clear(i)
 	}
@@ -502,6 +507,12 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 	}
 
 	sm.setState(newState, settings)
+}
+
+// nextBacklogStamp returns a new stamp for backlog counts. Stamps are wall-clock based so that
+// they keep increasing across root partition reloads, even if the latest stamp wasn't persisted.
+func (sm *scaleManager) nextBacklogStamp(prev int64) int64 {
+	return max(prev+1, sm.timeSource.Now().UnixNano())
 }
 
 func partitionIsFullyDrained(
@@ -564,6 +575,7 @@ func scaleStateToInfo(
 		Write:         write,
 		BacklogCounts: scaleState.GetBacklogCounts(),
 		BacklogCap:    scaleState.GetBacklogCap(),
+		BacklogStamp:  scaleState.GetBacklogStamp(),
 		Version:       scaleState.GetTargetVersion(),
 	}
 }

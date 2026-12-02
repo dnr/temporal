@@ -9,6 +9,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/number"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
 	"google.golang.org/grpc"
@@ -17,7 +18,11 @@ import (
 
 // setTrailerInOpts finds the grpc.TrailerCallOption in opts and populates it.
 func setTrailerInOpts(opts []grpc.CallOption, pc PartitionCounts) {
-	v, _ := pc.encode(true) // trailer path (server -> client) includes backlog info
+	setTrailerWithSelfInOpts(opts, pc, nil)
+}
+
+func setTrailerWithSelfInOpts(opts []grpc.CallOption, pc PartitionCounts, self *SelfBacklog) {
+	v, _ := pc.encode(true, self) // trailer path (server -> client) includes backlog info
 	md := metadata.Pairs(partitionCountsTrailerName, v)
 	for _, opt := range opts {
 		if t, ok := opt.(grpc.TrailerCallOption); ok {
@@ -259,9 +264,10 @@ func TestInvokeWithPartitionCounts_OutgoingContextHasHeader(t *testing.T) {
 		require.True(t, ok)
 		vals := md.Get(partitionCountsHeaderName)
 		require.Len(t, vals, 1)
-		parsed, err := parsePartitionCounts(vals[0])
+		parsed, self, err := parsePartitionCounts(vals[0])
 		require.NoError(t, err)
 		require.Equal(t, cachedPC, parsed)
+		require.Nil(t, self)
 
 		setTrailerInOpts(opts, cachedPC)
 		return &iwpcRes{value: "ok"}, nil
@@ -300,4 +306,125 @@ func TestInvokeWithPartitionCounts_NoLoadBalanceSkipsNegotiation(t *testing.T) {
 	require.Equal(t, "ok", res.value)
 	require.Equal(t, 1, calls)
 	require.Equal(t, cachedPC, cache.lookup(pkey)) // cache unchanged
+}
+
+func TestInvokeWithPartitionCounts_MergesSelfBacklog(t *testing.T) {
+	t.Parallel()
+	cache := newTestCache(t)
+
+	pkey := cache.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	rootPC := PartitionCounts{Read: 3, Write: 3, BacklogCap: 50, BacklogCount: []byte{10, 20, 30}, BacklogStamp: 100}
+	cache.put(pkey, rootPC)
+
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+		setTrailerWithSelfInOpts(opts, rootPC, &SelfBacklog{PartitionID: 1, BacklogCount: 5, SampleTime: 150})
+		return &iwpcRes{value: "ok"}, nil
+	}
+
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	require.NoError(t, err)
+
+	got := cache.lookup(pkey)
+	require.Equal(t, []byte{10, 5, 30}, got.BacklogCount)
+	require.Equal(t, int64(100), got.BacklogStamp)
+	require.Equal(t, []byte{10, 20, 30}, rootPC.BacklogCount, "must not mutate shared slice")
+}
+
+func TestPartitionCounts_MergeTrailer(t *testing.T) {
+	t.Parallel()
+
+	root := func(stamp int64, counts ...byte) PartitionCounts {
+		return PartitionCounts{Read: int32(len(counts)), Write: int32(len(counts)), BacklogCap: 50, BacklogCount: counts, BacklogStamp: stamp}
+	}
+	self := func(id int32, count byte, sampleTime int64) *SelfBacklog {
+		return &SelfBacklog{PartitionID: id, BacklogCount: number.Compact8(count), SampleTime: sampleTime}
+	}
+
+	t.Run("empty view takes trailer", func(t *testing.T) {
+		got := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), nil)
+		require.True(t, got.Equal(root(100, 10, 20, 30)))
+	})
+
+	t.Run("self-report overrides its own entry", func(t *testing.T) {
+		got := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(2, 7, 110))
+		require.Equal(t, []byte{10, 20, 7}, got.BacklogCount)
+		require.Equal(t, int64(100), got.BacklogStamp)
+	})
+
+	t.Run("self-report older than snapshot is ignored", func(t *testing.T) {
+		got := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(2, 7, 90))
+		require.True(t, got.Equal(root(100, 10, 20, 30)))
+	})
+
+	t.Run("later self-report replaces earlier one", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(1, 2, 120))
+		got := view.mergeTrailer(root(100, 10, 20, 30), self(1, 5, 130))
+		require.Equal(t, []byte{10, 5, 30}, got.BacklogCount)
+	})
+
+	t.Run("self-report matching current entry returns same view", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(1, 2, 120))
+		got := view.mergeTrailer(root(100, 10, 20, 30), self(1, 2, 130))
+		require.True(t, got.Equal(view))
+	})
+
+	t.Run("same or older snapshot keeps merged view", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(0, 1, 110))
+		got := view.mergeTrailer(root(100, 10, 20, 30), self(1, 2, 120))
+		require.Equal(t, []byte{1, 2, 30}, got.BacklogCount)
+		got = got.mergeTrailer(root(90, 99, 99, 99), nil)
+		require.Equal(t, []byte{1, 2, 30}, got.BacklogCount)
+		require.Equal(t, int64(100), got.BacklogStamp)
+	})
+
+	t.Run("newer snapshot replaces self-reports", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(0, 1, 150))
+		view = view.mergeTrailer(root(100, 10, 20, 30), self(1, 2, 250))
+		require.Equal(t, []byte{1, 2, 30}, view.BacklogCount)
+
+		// even self-reports sampled after the new snapshot are replaced
+		got := view.mergeTrailer(root(200, 11, 21, 31), nil)
+		require.True(t, got.Equal(root(200, 11, 21, 31)))
+
+		// and a self-report in the same trailer is applied on top of the new snapshot
+		got = view.mergeTrailer(root(200, 11, 21, 31), self(2, 3, 260))
+		require.Equal(t, []byte{11, 21, 3}, got.BacklogCount)
+		require.Equal(t, int64(200), got.BacklogStamp)
+	})
+
+	t.Run("read/write/cap always come from trailer", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), nil)
+		tr := root(90, 1, 2, 3)
+		tr.Write, tr.BacklogCap = 2, 60
+		got := view.mergeTrailer(tr, nil)
+		require.Equal(t, int32(2), got.Write)
+		require.Equal(t, number.Compact8(60), got.BacklogCap)
+		require.Equal(t, []byte{10, 20, 30}, got.BacklogCount)
+	})
+
+	t.Run("no stamp replaces everything", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(1, 2, 110))
+		got := view.mergeTrailer(root(0, 1, 2, 3), self(0, 9, 120))
+		require.True(t, got.Equal(root(0, 1, 2, 3)))
+	})
+
+	t.Run("invalid trailer clears view", func(t *testing.T) {
+		view := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), nil)
+		got := view.mergeTrailer(PartitionCounts{}, self(0, 1, 110))
+		require.False(t, got.Valid())
+	})
+
+	t.Run("out of range self-report is ignored", func(t *testing.T) {
+		got := PartitionCounts{}.mergeTrailer(root(100, 10, 20, 30), self(3, 7, 110))
+		require.True(t, got.Equal(root(100, 10, 20, 30)))
+	})
+
+	t.Run("does not mutate inputs", func(t *testing.T) {
+		tr := root(100, 10, 20, 30)
+		view := PartitionCounts{}.mergeTrailer(tr, self(0, 1, 250))
+		_ = view.mergeTrailer(root(200, 11, 21, 31), self(2, 3, 260))
+		_ = view.mergeTrailer(tr, self(1, 3, 270))
+		require.Equal(t, []byte{10, 20, 30}, tr.BacklogCount)
+		require.Equal(t, []byte{1, 20, 30}, view.BacklogCount)
+	})
 }
