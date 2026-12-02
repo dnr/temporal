@@ -471,9 +471,8 @@ func (s *MatcherDataSuite) TestRateLimitedBacklog() {
 			for {
 				if pres := s.pollFakeTime(time.Second); pres.ctxErr != nil {
 					return
-				} else {
-					pres.task.fcTx.Close()
 				}
+				pres.task.fcTx.Close()
 				lastTask.Store(s.now().UnixNano())
 			}
 		}()
@@ -515,9 +514,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimit() {
 			for {
 				if pres := s.pollFakeTime(time.Second); pres.ctxErr != nil {
 					return
-				} else {
-					pres.task.fcTx.Close()
 				}
+				pres.task.fcTx.Close()
 				lastTask.Store(s.now().UnixNano())
 			}
 		}()
@@ -581,7 +579,7 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitCancelWakesBlockedMatch() {
 	s.Require().Equal(task1a, res.task)
 
 	tx := res.task.fcTx
-	s.NoError(tx.Reserve(context.Background()))
+	s.Require().NoError(tx.Reserve(context.Background()))
 
 	// Enqueue a second key1 task. key1 is now rate-limited, so it cannot match yet.
 	task1b := s.newBacklogTaskWithPriority(2, 0, nil, key1)
@@ -626,7 +624,7 @@ func (s *MatcherDataSuite) TestRateLimitCancelWakesBlockedMatch() {
 	s.Require().Equal(task1, res.task)
 
 	tx := res.task.fcTx
-	s.NoError(tx.Reserve(context.Background()))
+	s.Require().NoError(tx.Reserve(context.Background()))
 
 	// Enqueue a second key1 task. The partition is now rate-limited, so it cannot match yet.
 	task2 := s.newBacklogTask(2, 0, nil)
