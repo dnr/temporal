@@ -63,8 +63,10 @@ const defaultTaskDispatchRPS = 100000.0
 const selfBacklogRefreshInterval = time.Second
 
 type selfBacklogSample struct {
-	at    time.Time
-	count number.Compact8
+	at       time.Time
+	count    number.Compact8 // encoded with encodeBacklogCount
+	draining bool            // whether this partition was draining (id >= write) at the time
+	drained  bool            // whether all backlogs were fully drained at the time
 }
 
 type (
@@ -457,9 +459,12 @@ func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqu
 	}
 
 	now := pm.engine.timeSource.Now()
+	draining := normal.PartitionId() >= int(scaleInfo.GetWrite())
 	sample := pm.selfBacklog.Load()
-	if sample == nil || now.Sub(sample.at) >= selfBacklogRefreshInterval {
-		total, ok := pm.totalBacklogCount()
+	// Recompute if draining changed since the sample: the encoding depends on it, and clients
+	// stop polling draining partitions that report zero.
+	if sample == nil || now.Sub(sample.at) >= selfBacklogRefreshInterval || sample.draining != draining {
+		total, drained, ok := pm.backlogSummary()
 		if !ok {
 			return nil
 		}
@@ -467,7 +472,12 @@ func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqu
 		if sample != nil {
 			prev = sample.count
 		}
-		newSample := &selfBacklogSample{at: now, count: number.UpdateCompact8(total, prev)}
+		newSample := &selfBacklogSample{
+			at:       now,
+			count:    encodeBacklogCount(total, prev, draining, drained),
+			draining: draining,
+			drained:  drained,
+		}
 		// if we lose a race, another caller just stored an equally fresh sample; either is fine
 		pm.selfBacklog.CompareAndSwap(sample, newSample)
 		sample = newSample
@@ -479,13 +489,14 @@ func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqu
 	}
 }
 
-// totalBacklogCount returns the approximate backlog count summed over the loaded physical
-// queues of this partition. This should match how the root computes backlog counts (see
-// totalBacklogFromDescribeResponse). ok is false if the default queue isn't initialized.
-func (pm *taskQueuePartitionManagerImpl) totalBacklogCount() (total int64, ok bool) {
+// backlogSummary returns the approximate backlog count summed over the loaded physical queues
+// of this partition, and whether they're all fully drained. This should match how the root
+// computes backlog counts (see backlogFromDescribeResponse). ok is false if the default
+// queue isn't initialized.
+func (pm *taskQueuePartitionManagerImpl) backlogSummary() (total int64, drained bool, ok bool) {
 	dbq, err := pm.defaultQueueFuture.GetIfReady()
 	if err != nil || dbq == nil || !physicalQueueInitialized(dbq) {
-		return 0, false
+		return 0, false, false
 	}
 	queues := []physicalTaskQueueManager{dbq}
 	pm.versionedQueuesLock.RLock()
@@ -494,12 +505,17 @@ func (pm *taskQueuePartitionManagerImpl) totalBacklogCount() (total int64, ok bo
 	}
 	pm.versionedQueuesLock.RUnlock()
 
+	drained = true
 	for _, q := range queues {
-		for _, st := range q.GetInternalTaskQueueStatus() {
-			total += st.GetApproximateBacklogCount()
+		if !physicalQueueInitialized(q) {
+			// may have backlog that we don't know about yet
+			drained = false
 		}
+		qTotal, qDrained := summarizeBacklog(q.GetInternalTaskQueueStatus())
+		total += qTotal
+		drained = drained && qDrained
 	}
-	return total, true
+	return total, drained, true
 }
 
 // physicalQueueInitialized returns true if q has finished initializing, without blocking.

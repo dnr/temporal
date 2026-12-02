@@ -455,12 +455,12 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 		}
 
 		// update backlog count
-		total := totalBacklogFromDescribeResponse(res)
+		total, drained := backlogFromDescribeResponse(res)
 		var prev number.Compact8
 		if id < int32(len(prevBacklog)) {
 			prev = prevBacklog[id]
 		}
-		newBacklog[id] = number.UpdateCompact8(total, prev)
+		newBacklog[id] = encodeBacklogCount(total, prev, id >= info.Write, drained)
 
 		// check drain state for partitions in the draining range
 		if checkDrain &&
@@ -555,13 +555,42 @@ func partitionIsFullyDrained(
 	return true
 }
 
-func totalBacklogFromDescribeResponse(res *matchingservice.DescribeTaskQueuePartitionResponse) (total int64) {
+// backlogFromDescribeResponse returns the total approximate backlog count of a partition,
+// and whether all of its backlogs are fully drained.
+func backlogFromDescribeResponse(res *matchingservice.DescribeTaskQueuePartitionResponse) (total int64, drained bool) {
+	var statuses []*taskqueuespb.InternalTaskQueueStatus
 	for _, v := range res.GetVersionsInfoInternal() {
-		for _, q := range v.GetPhysicalTaskQueueInfo().GetInternalTaskQueueStatus() {
-			total += q.GetApproximateBacklogCount()
-		}
+		statuses = append(statuses, v.GetPhysicalTaskQueueInfo().GetInternalTaskQueueStatus()...)
 	}
-	return
+	return summarizeBacklog(statuses)
+}
+
+// summarizeBacklog returns the total approximate backlog count over the given statuses, and
+// whether they're all fully drained. An empty list is not considered drained, since that
+// may mean the queue isn't initialized yet.
+func summarizeBacklog(statuses []*taskqueuespb.InternalTaskQueueStatus) (total int64, drained bool) {
+	drained = len(statuses) > 0
+	for _, q := range statuses {
+		total += q.GetApproximateBacklogCount()
+		drained = drained && q.GetBacklogDrained()
+	}
+	return total, drained
+}
+
+// encodeBacklogCount encodes a partition's backlog count for load balancing, using hysteresis
+// relative to the previous value.
+//
+// Clients don't send polls to draining partitions (id >= write) whose backlog count is zero,
+// so for those, the encoded value must be zero only if the partition is fully drained. This
+// covers small backlogs that would otherwise encode to zero, and approximate counts that are
+// zero (or wrong) when there are still tasks.
+func encodeBacklogCount(total int64, prev number.Compact8, draining, drained bool) number.Compact8 {
+	if !draining {
+		return number.UpdateCompact8(total, prev)
+	} else if drained {
+		return 0
+	}
+	return max(number.UpdateCompact8(total, prev), 1)
 }
 
 func scaleStateToReadCount(scaleState *persistencespb.PartitionScaleState) int32 {

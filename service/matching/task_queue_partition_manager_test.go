@@ -588,6 +588,7 @@ func TestSelfBacklogForTrailer(t *testing.T) {
 			{ApproximateBacklogCount: 100},
 		}
 	}).AnyTimes()
+	versionedQueue.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil).AnyTimes()
 	versionedQueue.EXPECT().GetInternalTaskQueueStatus().Return([]*taskqueuespb.InternalTaskQueueStatus{
 		{ApproximateBacklogCount: 50},
 	}).AnyTimes()
@@ -623,6 +624,49 @@ func TestSelfBacklogForTrailer(t *testing.T) {
 	// not sent if the root doesn't send backlog stamps, or out of range
 	require.Nil(t, pm.selfBacklogForTrailer(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 4}))
 	require.Nil(t, newPM(5).selfBacklogForTrailer(scaleInfo))
+}
+
+func TestSelfBacklogForTrailer_Draining(t *testing.T) {
+	controller := gomock.NewController(t)
+	queue := NewMockphysicalTaskQueueManager(controller)
+	var status atomic.Pointer[taskqueuespb.InternalTaskQueueStatus]
+	queue.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil).AnyTimes()
+	queue.EXPECT().GetInternalTaskQueueStatus().DoAndReturn(func() []*taskqueuespb.InternalTaskQueueStatus {
+		return []*taskqueuespb.InternalTaskQueueStatus{status.Load()}
+	}).AnyTimes()
+
+	ts := clock.NewEventTimeSource()
+	f := future.NewFuture[physicalTaskQueueManager]()
+	f.Set(queue, nil)
+	pm := &taskQueuePartitionManagerImpl{
+		engine:             &matchingEngineImpl{timeSource: ts},
+		partition:          newTestTaskQueue(namespaceID, taskQueueName, enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(3),
+		defaultQueueFuture: f,
+	}
+	draining := &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123}
+	writable := &taskqueuespb.PartitionScaleInfo{Read: 4, Write: 4, BacklogStamp: 123}
+
+	get := func(scaleInfo *taskqueuespb.PartitionScaleInfo) number.Compact8 {
+		ts.Advance(selfBacklogRefreshInterval)
+		return pm.selfBacklogForTrailer(scaleInfo).BacklogCount
+	}
+
+	// a few tasks left: writable partitions report zero, draining ones report non-zero
+	status.Store(&taskqueuespb.InternalTaskQueueStatus{ApproximateBacklogCount: 5})
+	require.Equal(t, number.Compact8(0), get(writable))
+	require.Equal(t, number.Compact8(1), get(draining))
+
+	// switching to draining recomputes immediately, without waiting for the refresh interval
+	require.Equal(t, number.Compact8(0), get(writable))
+	require.Equal(t, number.Compact8(1), pm.selfBacklogForTrailer(draining).BacklogCount)
+
+	// approximate count is zero, but not actually drained
+	status.Store(&taskqueuespb.InternalTaskQueueStatus{ApproximateBacklogCount: 0})
+	require.Equal(t, number.Compact8(1), get(draining))
+
+	// drained
+	status.Store(&taskqueuespb.InternalTaskQueueStatus{ApproximateBacklogCount: 0, BacklogDrained: true})
+	require.Equal(t, number.Compact8(0), get(draining))
 }
 
 // activeInternalStatus filters out any draining backlog entries, leaving only

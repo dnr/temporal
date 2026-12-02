@@ -1305,7 +1305,7 @@ func (s *ScaleManagerSuite) TestNoDrainWithBacklog() {
 		MaxTarget:     4,
 		TargetVersion: 0,
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
-		BacklogCounts: []byte{0, 0, 0, 0},
+		BacklogCounts: []byte{0, 0, 1, 1}, // draining partitions that aren't drained are non-zero
 	}
 	// Partitions report not-drained with no backlog count, so nothing changes.
 	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
@@ -1352,7 +1352,7 @@ func (s *ScaleManagerSuite) TestDrainSkippedDuringBufferTime() {
 		MaxTarget:     4,
 		TargetVersion: 0,
 		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
-		BacklogCounts: []byte{0, 0, 0, 0},
+		BacklogCounts: []byte{0, 0, 1, 1}, // draining partitions that aren't drained are non-zero
 	}
 	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
 		Return(&matchingservice.DescribeTaskQueuePartitionResponse{}, nil).AnyTimes()
@@ -1779,4 +1779,74 @@ func (s *ScaleManagerSuite) TestSameTargetAndCapSkipsWrite() {
 
 	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
 		30*time.Millisecond, time.Millisecond, "no write when both target and cap are unchanged")
+}
+
+// TestDrainingPartitionBacklogEncoding verifies that draining partitions with a small or
+// miscounted backlog get a non-zero backlog count, and drained ones get zero.
+func (s *ScaleManagerSuite) TestDrainingPartitionBacklogEncoding() {
+	s.settings.BackgroundInterval = 50 * time.Millisecond
+	s.settings.DrainBufferTime = time.Hour // disable drain
+
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
+	// partition: 0, 1 writable with 5 tasks; 2 draining with 5 tasks; 3 draining and drained
+	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *matchingservice.DescribeTaskQueuePartitionRequest, _ ...grpc.CallOption) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
+			if req.GetTaskQueuePartition().GetNormalPartitionId() == 3 {
+				return backlogDescribeResponse(0, true), nil
+			}
+			return backlogDescribeResponse(5, false), nil
+		}).AnyTimes()
+
+	writes := make(chan dbWrite, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, sync bool) {
+			writes <- dbWrite{common.CloneProto(state), sync}
+		}).
+		Return(nil)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+
+	initial := &persistencespb.PartitionScaleState{
+		Target:        2,
+		MaxTarget:     4,
+		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
+		BacklogCounts: []byte{0, 0, 0, 7},
+	}
+	s.startManager(4, initial)
+	s.fireBackgroundTimer()
+
+	w := waitRecv(s, writes, "backlog update never wrote")
+	s.Equal([]byte{0, 0, 1, 0}, w.state.BacklogCounts)
+}
+
+func TestEncodeBacklogCount(t *testing.T) {
+	c1000 := number.EncodeCompact8(1000)
+	require.Equal(t, number.Compact8(0), encodeBacklogCount(5, 0, false, false))
+	require.Equal(t, c1000, encodeBacklogCount(1000, 0, false, false))
+	require.Equal(t, c1000, encodeBacklogCount(1010, c1000, false, false), "uses hysteresis")
+
+	require.Equal(t, number.Compact8(1), encodeBacklogCount(5, 0, true, false), "small backlog is non-zero")
+	require.Equal(t, number.Compact8(1), encodeBacklogCount(0, 0, true, false), "not drained is non-zero")
+	require.Equal(t, c1000, encodeBacklogCount(1000, 0, true, false))
+	require.Equal(t, number.Compact8(0), encodeBacklogCount(0, c1000, true, true), "drained is zero")
+	require.Equal(t, number.Compact8(0), encodeBacklogCount(3, c1000, true, true), "drained is zero even with stale count")
+}
+
+func TestSummarizeBacklog(t *testing.T) {
+	total, drained := summarizeBacklog(nil)
+	require.Zero(t, total)
+	require.False(t, drained, "empty status list is not drained")
+
+	total, drained = summarizeBacklog([]*taskqueuespb.InternalTaskQueueStatus{
+		{ApproximateBacklogCount: 3, BacklogDrained: true},
+		{ApproximateBacklogCount: 4, BacklogDrained: false},
+	})
+	require.Equal(t, int64(7), total)
+	require.False(t, drained)
+
+	_, drained = summarizeBacklog([]*taskqueuespb.InternalTaskQueueStatus{
+		{BacklogDrained: true},
+		{BacklogDrained: true},
+	})
+	require.True(t, drained)
 }

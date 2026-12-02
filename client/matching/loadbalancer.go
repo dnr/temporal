@@ -3,6 +3,7 @@ package matching
 import (
 	"math"
 	"math/rand"
+	"slices"
 	"sync"
 
 	"go.temporal.io/server/common/dynamicconfig"
@@ -209,7 +210,11 @@ func (lb *defaultLoadBalancer) PickReadPartition(
 		return tqlb.forceReadPartition(partitionCount, n)
 	}
 
-	return tqlb.pickReadPartition(partitionCount, pc.BacklogCount, pc.BacklogCap)
+	writeCount := partitionCount
+	if pc.Valid() {
+		writeCount = min(int(pc.Write), partitionCount)
+	}
+	return tqlb.pickReadPartition(partitionCount, writeCount, pc.BacklogCount, pc.BacklogCap)
 }
 
 func (lb *defaultLoadBalancer) getTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
@@ -236,8 +241,11 @@ func newTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
 	}
 }
 
+// pickReadPartition picks a partition in [0, partitionCount) to poll. Partitions in
+// [writeCount, partitionCount) are draining: they only get polls if they have backlog.
 func (b *tqLoadBalancer) pickReadPartition(
 	partitionCount int,
+	writeCount int,
 	backlogCounts []number.Compact8,
 	backlogCap number.Compact8,
 ) *pollToken {
@@ -247,8 +255,13 @@ func (b *tqLoadBalancer) pickReadPartition(
 	b.ensurePartitionCountLocked(partitionCount)
 
 	var pickedPartitionID int
-	if backlogCap > 0 && hasCompleteAndPositiveBacklog(partitionCount, backlogCounts) {
-		pickedPartitionID = pickPartitionByWeight(partitionCount, backlogCounts)
+	if backlogCap > 0 && len(backlogCounts) >= partitionCount && writeCount > 0 {
+		if hasPositiveBacklog(backlogCounts[:partitionCount]) {
+			pickedPartitionID = pickPartitionByWeight(partitionCount, writeCount, backlogCounts)
+		} else {
+			// No backlog anywhere, so there's no reason to poll draining partitions.
+			pickedPartitionID = b.pickReadPartitionWithFewestPolls(writeCount)
+		}
 	} else {
 		pickedPartitionID = b.pickReadPartitionWithFewestPolls(partitionCount)
 	}
@@ -261,28 +274,22 @@ func (b *tqLoadBalancer) pickReadPartition(
 	}
 }
 
-func hasCompleteAndPositiveBacklog(partitionCount int, backlogCounts []number.Compact8) bool {
-	if len(backlogCounts) < partitionCount {
-		return false
-	}
-	for partitionID := range partitionCount {
-		if backlogCounts[partitionID] > 0 {
-			return true
-		}
-	}
-	return false
+func hasPositiveBacklog(backlogCounts []number.Compact8) bool {
+	return slices.ContainsFunc(backlogCounts, func(c number.Compact8) bool { return c > 0 })
 }
 
 // pickPartitionByWeight randomly selects a partition in proportion to its backlog weight.
-func pickPartitionByWeight(partitionCount int, backlogCounts []number.Compact8) int {
+// backlogCounts must have at least partitionCount entries, and at least one of them must be
+// positive, so the total weight is positive.
+func pickPartitionByWeight(partitionCount, writeCount int, backlogCounts []number.Compact8) int {
 	var totalWeight int64
 	for partitionID := range partitionCount {
-		totalWeight += readPartitionWeight(backlogCounts, partitionID)
+		totalWeight += readPartitionWeight(backlogCounts[partitionID], partitionID >= writeCount)
 	}
 
 	r := rand.Int63n(totalWeight)
 	for partitionID := range partitionCount {
-		r -= readPartitionWeight(backlogCounts, partitionID)
+		r -= readPartitionWeight(backlogCounts[partitionID], partitionID >= writeCount)
 		if r < 0 {
 			return partitionID
 		}
@@ -290,11 +297,14 @@ func pickPartitionByWeight(partitionCount int, backlogCounts []number.Compact8) 
 	return partitionCount - 1
 }
 
-func readPartitionWeight(backlogCounts []number.Compact8, partitionID int) int64 {
-	if partitionID >= len(backlogCounts) {
-		return readPartitionWeightFloor
+// readPartitionWeight returns the poll weight for a partition with the given backlog count.
+// Draining partitions with zero backlog count are fully drained (the server ensures that
+// draining partitions with any backlog report a non-zero count), so they get zero weight.
+func readPartitionWeight(backlogCount number.Compact8, draining bool) int64 {
+	if draining && backlogCount == 0 {
+		return 0
 	}
-	return number.DecodeCompact8(backlogCounts[partitionID]) + readPartitionWeightFloor
+	return number.DecodeCompact8(backlogCount) + readPartitionWeightFloor
 }
 
 func (b *tqLoadBalancer) forceReadPartition(partitionCount, partitionID int) *pollToken {
