@@ -29,6 +29,7 @@ import (
 	hlc "go.temporal.io/server/common/clock/hybrid_logical_clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/future"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
@@ -667,6 +668,58 @@ func TestSelfBacklogForTrailer_Draining(t *testing.T) {
 	// drained
 	status.Store(&taskqueuespb.InternalTaskQueueStatus{ApproximateBacklogCount: 0, BacklogDrained: true})
 	require.Equal(t, number.Compact8(0), get(draining))
+}
+
+func TestPollTask_DrainState(t *testing.T) {
+	controller := gomock.NewController(t)
+	queue := NewMockphysicalTaskQueueManager(controller)
+	var status atomic.Pointer[taskqueuespb.InternalTaskQueueStatus]
+	queue.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil).AnyTimes()
+	queue.EXPECT().GetInternalTaskQueueStatus().DoAndReturn(func() []*taskqueuespb.InternalTaskQueueStatus {
+		return []*taskqueuespb.InternalTaskQueueStatus{status.Load()}
+	}).AnyTimes()
+
+	ts := clock.NewEventTimeSource()
+	f := future.NewFuture[physicalTaskQueueManager]()
+	f.Set(queue, nil)
+	udm := &mockUserDataManager{}
+	pm := &taskQueuePartitionManagerImpl{
+		engine:             &matchingEngineImpl{timeSource: ts},
+		partition:          newTestTaskQueue(namespaceID, taskQueueName, enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(3),
+		defaultQueueFuture: f,
+		userDataManager:    udm,
+		throttledLogger:    log.NewNoopLogger(),
+		config:             &taskQueueConfig{PartitionSelfBacklog: func() bool { return true }},
+	}
+	status.Store(&taskqueuespb.InternalTaskQueueStatus{BacklogDrained: true})
+
+	// writable partitions are never draining
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 4, BacklogStamp: 123})
+	draining, drained := pm.drainState()
+	require.False(t, draining)
+	require.False(t, drained)
+
+	// not enabled without backlog stamps (e.g. old root)
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2})
+	draining, _ = pm.drainState()
+	require.False(t, draining)
+
+	// draining and drained: polls are rejected
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123})
+	draining, drained = pm.drainState()
+	require.True(t, draining)
+	require.True(t, drained)
+	_, _, err := pm.PollTask(context.Background(), &pollMetadata{})
+	require.ErrorIs(t, err, errPartitionDrained)
+	var stale *serviceerrors.StalePartitionCounts
+	require.ErrorAs(t, err, &stale, "clients retry StalePartitionCounts on another partition")
+
+	// draining with backlog
+	status.Store(&taskqueuespb.InternalTaskQueueStatus{ApproximateBacklogCount: 100})
+	ts.Advance(selfBacklogRefreshInterval)
+	draining, drained = pm.drainState()
+	require.True(t, draining)
+	require.False(t, drained)
 }
 
 // activeInternalStatus filters out any draining backlog entries, leaving only

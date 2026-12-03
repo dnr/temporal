@@ -53,6 +53,7 @@ var (
 	errDefaultQueueNotInit  = serviceerror.NewInternal("defaultQueue is not initializaed")
 	errPartitionInvalid     = serviceerrors.NewStalePartitionCounts("partition is invalid")
 	errPartitionDraining    = serviceerrors.NewStalePartitionCounts("partition is draining")
+	errPartitionDrained     = serviceerrors.NewStalePartitionCounts("partition is drained")
 	errPartitionCountsStale = serviceerrors.NewStalePartitionCounts("counts are too far off")
 )
 
@@ -61,6 +62,10 @@ const defaultTaskDispatchRPS = 100000.0
 // selfBacklogRefreshInterval limits how often a partition recomputes its self-reported
 // backlog count for partition count trailers.
 const selfBacklogRefreshInterval = time.Second
+
+// drainingPollMaxWait limits how long a poll waits on a draining partition, so that pollers
+// move elsewhere soon after it becomes fully drained.
+const drainingPollMaxWait = 5 * time.Second
 
 type selfBacklogSample struct {
 	at       time.Time
@@ -453,9 +458,39 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 // view of backlog counts fresher than the root's periodic updates. It's recomputed at most
 // once per selfBacklogRefreshInterval.
 func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqueuespb.PartitionScaleInfo) *matching.SelfBacklog {
+	sample := pm.backlogSample(scaleInfo)
+	if sample == nil {
+		return nil
+	}
+	return &matching.SelfBacklog{
+		PartitionID:  int32(pm.partition.(*tqid.NormalPartition).PartitionId()),
+		BacklogCount: sample.count,
+		SampleTime:   sample.at.UnixNano(),
+	}
+}
+
+// drainState returns whether this partition is draining (its id is at or above the write
+// count, so it doesn't accept new tasks), and if so, whether it's fully drained. It uses the
+// same cached sample as selfBacklogForTrailer.
+func (pm *taskQueuePartitionManagerImpl) drainState() (draining, drained bool) {
+	sample := pm.backlogSample(pm.userDataManager.PartitionScale())
+	if sample == nil {
+		return false, false
+	}
+	return sample.draining, sample.draining && sample.drained
+}
+
+// backlogSample returns a recent sample of this partition's backlog state, or nil if not
+// applicable. It's recomputed at most once per selfBacklogRefreshInterval (or when the
+// partition switches to or from draining).
+func (pm *taskQueuePartitionManagerImpl) backlogSample(scaleInfo *taskqueuespb.PartitionScaleInfo) *selfBacklogSample {
 	normal, ok := pm.partition.(*tqid.NormalPartition)
-	if !ok || scaleInfo.GetBacklogStamp() == 0 || normal.PartitionId() >= int(scaleInfo.GetRead()) {
-		// not a normal partition, root isn't tracking backlog counts, or out of range
+	if !ok ||
+		scaleInfo.GetBacklogStamp() == 0 ||
+		scaleInfo.GetWrite() <= 0 ||
+		scaleInfo.GetWrite() > scaleInfo.GetRead() ||
+		normal.PartitionId() >= int(scaleInfo.GetRead()) {
+		// not a normal partition, root isn't tracking backlog counts, invalid, or out of range
 		return nil
 	}
 
@@ -483,11 +518,7 @@ func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqu
 		pm.selfBacklog.CompareAndSwap(sample, newSample)
 		sample = newSample
 	}
-	return &matching.SelfBacklog{
-		PartitionID:  int32(normal.PartitionId()),
-		BacklogCount: sample.count,
-		SampleTime:   sample.at.UnixNano(),
-	}
+	return sample
 }
 
 // backlogSummary returns the approximate backlog count summed over the loaded physical queues
@@ -982,6 +1013,19 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 		return nil, false, err
 	}
 
+	// A draining partition can't get new tasks, so once it's fully drained, polls should go
+	// elsewhere. Reject them (the trailer tells the client that this partition has no backlog,
+	// so it'll pick a different one), and don't let them wait long while draining, so they
+	// don't stay parked here after it's drained.
+	draining, drained := pm.drainState()
+	if drained {
+		return nil, false, errPartitionDrained
+	} else if draining {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, drainingPollMaxWait)
+		defer cancel()
+	}
+
 	var err error
 	dbq := pm.defaultQueue()
 	if dbq == nil {
@@ -1095,6 +1139,10 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 	task, err := dbq.PollTask(ctx, pollMetadata)
 	if task != nil {
 		task.pollerScalingDecision = dbq.MakePollerScalingDecision(ctx, pollMetadata.localPollStartTime, task)
+	} else if draining && errors.Is(err, errNoTasks) {
+		if _, drained := pm.drainState(); drained {
+			err = errPartitionDrained
+		}
 	}
 
 	// Update poller timestamp when poll ends, unless cancelled (e.g., shutdown/disconnect).
