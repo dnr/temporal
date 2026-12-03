@@ -38,6 +38,9 @@ type PartitionCounts struct {
 	// DrainedEncoding means that zero backlog counts for draining partitions (id >= Write)
 	// mean that the partition is fully drained (see PartitionScaleInfo.drained_encoding).
 	DrainedEncoding bool
+	// ExplorePct is the percent of polls to send to uniformly random writable partitions
+	// when picking read partitions by backlog.
+	ExplorePct int32
 }
 
 // SelfBacklog is a partition's report of its own backlog count, sent in trailers.
@@ -66,6 +69,7 @@ func (pc PartitionCounts) encode(includeBacklogInfo bool, self *SelfBacklog) (st
 		cpc.BacklogCount = pc.BacklogCount
 		cpc.BacklogStamp = pc.BacklogStamp
 		cpc.DrainedEncoding = pc.DrainedEncoding
+		cpc.PollExplorePercent = pc.ExplorePct
 		if self != nil {
 			cpc.SelfBacklog = &taskqueuespb.PartitionSelfBacklog{
 				PartitionId:  self.PartitionID,
@@ -105,6 +109,7 @@ func (pc PartitionCounts) Equal(other PartitionCounts) bool {
 		pc.BacklogCap == other.BacklogCap &&
 		pc.BacklogStamp == other.BacklogStamp &&
 		pc.DrainedEncoding == other.DrainedEncoding &&
+		pc.ExplorePct == other.ExplorePct &&
 		bytes.Equal(pc.BacklogCount, other.BacklogCount)
 }
 
@@ -172,6 +177,7 @@ func parsePartitionCounts(hdr string) (PartitionCounts, *SelfBacklog, error) {
 		BacklogCount:    cpc.GetBacklogCount(),
 		BacklogStamp:    cpc.GetBacklogStamp(),
 		DrainedEncoding: cpc.GetDrainedEncoding(),
+		ExplorePct:      cpc.GetPollExplorePercent(),
 	}, self, nil
 }
 

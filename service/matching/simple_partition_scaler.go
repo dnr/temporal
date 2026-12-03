@@ -119,10 +119,10 @@ func (s *simplePartitionScaler) OnTasks(in PartitionScalerInput) PartitionScaler
 
 	if cfg.Fixed > 0 {
 		s.lastLoggedTargetBeforeMax = 0
-		return PartitionScalerDecision{NewTarget: int(cfg.Fixed), BacklogCap: int(cfg.BacklogCap), Reason: "fixed"}
+		return PartitionScalerDecision{NewTarget: int(cfg.Fixed), BacklogCap: int(cfg.BacklogCap), PollExplorePercent: int(cfg.PollExplorePercent), Reason: "fixed"}
 	} else if fixed := multiplied(cfg.FixedAsMultipleOfLegacy); fixed > 0 {
 		s.lastLoggedTargetBeforeMax = 0
-		return PartitionScalerDecision{NewTarget: fixed, BacklogCap: int(cfg.BacklogCap), Reason: "fixed as multiple of legacy"}
+		return PartitionScalerDecision{NewTarget: fixed, BacklogCap: int(cfg.BacklogCap), PollExplorePercent: int(cfg.PollExplorePercent), Reason: "fixed as multiple of legacy"}
 	}
 
 	// init trackers in use
@@ -187,10 +187,11 @@ func (s *simplePartitionScaler) OnTasks(in PartitionScalerInput) PartitionScaler
 
 	privateState, _ := anypb.New(&state) // ignore error, just use nil
 	return PartitionScalerDecision{
-		NewTarget:    totalTarget,
-		BacklogCap:   int(cfg.BacklogCap),
-		PrivateState: privateState,
-		Reason:       addReason,
+		NewTarget:          totalTarget,
+		BacklogCap:         int(cfg.BacklogCap),
+		PollExplorePercent: int(cfg.PollExplorePercent),
+		PrivateState:       privateState,
+		Reason:             addReason,
 	}
 }
 

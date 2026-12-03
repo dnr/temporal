@@ -291,6 +291,11 @@ type SimplePartitionScalerSettings struct {
 	// When in use, they should be set so that Reset < Base < Cap.
 	BacklogCap int32
 
+	// PollExplorePercent is the percent (0-100) of polls that clients send to a uniformly
+	// random writable partition instead of picking by backlog count (when BacklogCap > 0).
+	// This keeps clients' view of each partition's backlog fresh. Defaults to 10 if not set.
+	PollExplorePercent int32
+
 	// Overall bounds (0 means don't enforce).
 	Min int32
 	Max int32

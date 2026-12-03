@@ -446,6 +446,7 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 		BacklogCount:    []byte(scaleInfo.GetBacklogCounts()),
 		BacklogStamp:    scaleInfo.GetBacklogStamp(),
 		DrainedEncoding: scaleInfo.GetDrainedEncoding(),
+		ExplorePct:      scaleInfo.GetPollExplorePercent(),
 	}.SetTrailer(ctx, self)
 	if err != nil {
 		// TODO(dp): this is very noisy in unit tests, figure out how to log it only in non-test

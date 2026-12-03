@@ -200,6 +200,9 @@ message PartitionScaleInfo {
   // can stop polling draining partitions with zero counts. The root sets this only after it
   // has computed all of backlog_counts this way itself.
   bool drained_encoding = 7;
+  // Poll load balancing config from scaler: percent of polls that clients should send to
+  // uniformly random writable partitions (when load balancing polls by backlog).
+  int32 poll_explore_percent = 6;
 
   // version identifies a specific version of the scale state, which changes when the target
   // number of partitions (i.e. the write count) changes. It may not change for other changes
@@ -229,6 +232,8 @@ message ClientPartitionCounts {
   // to be fully drained (per drained_encoding). Partitions may reject polls from these
   // clients when fully drained, since the client will pick a different partition on retry.
   bool avoids_drained = 9;
+  // See PartitionScaleInfo.poll_explore_percent.
+  int32 poll_explore_percent = 7;
 }
 
 // PartitionSelfBacklog is a partition's report of its own backlog count.

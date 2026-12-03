@@ -209,14 +209,17 @@ func (sm *scaleManager) callScaler() {
 		PrivateState:  sm.scaleState.GetPrivateScalerState(),
 	})
 	backlogCapC8 := number.EncodeCompact8(int64(decision.BacklogCap))
+	pollExplorePercent := int32(max(0, min(100, decision.PollExplorePercent)))
 	disabledStateNeedsCleanup := decision.NewTarget == 0 &&
 		(len(sm.scaleState.GetBacklogState()) > 0 ||
 			len(sm.scaleState.GetBacklogCounts()) > 0 ||
 			sm.scaleState.GetBacklogCap() != 0 ||
+			sm.scaleState.GetPollExplorePercent() != 0 ||
 			sm.scaleState.GetPrivateScalerState() != nil)
 	if decision.NoChange ||
 		decision.NewTarget == int(sm.scaleState.GetTarget()) &&
 			backlogCapC8 == number.Compact8(sm.scaleState.GetBacklogCap()) &&
+			(decision.NewTarget == 0 || pollExplorePercent == sm.scaleState.GetPollExplorePercent()) &&
 			!disabledStateNeedsCleanup {
 		return
 	}
@@ -232,6 +235,7 @@ func (sm *scaleManager) callScaler() {
 	newState.MaxTarget = max(newState.MaxTarget, target)
 	newState.TargetVersion = sm.timeSource.Now().UnixNano()
 	newState.BacklogCap = int32(backlogCapC8)
+	newState.PollExplorePercent = pollExplorePercent
 	newState.PrivateScalerState = decision.PrivateState
 	var prevRead, prevWrite int32
 	if target == 0 {
@@ -243,6 +247,7 @@ func (sm *scaleManager) callScaler() {
 		newState.BacklogCounts = nil
 		newState.BacklogStamp = 0
 		newState.BacklogCap = 0
+		newState.PollExplorePercent = 0
 		newState.PrivateScalerState = nil
 	}
 
@@ -670,11 +675,12 @@ func scaleStateToInfo(
 		read-allowedShrink,
 	)
 	return &taskqueuespb.PartitionScaleInfo{
-		Read:          read,
-		Write:         write,
-		BacklogCounts: scaleState.GetBacklogCounts(),
-		BacklogCap:    scaleState.GetBacklogCap(),
-		BacklogStamp:  scaleState.GetBacklogStamp(),
-		Version:       scaleState.GetTargetVersion(),
+		Read:               read,
+		Write:              write,
+		BacklogCounts:      scaleState.GetBacklogCounts(),
+		BacklogCap:         scaleState.GetBacklogCap(),
+		BacklogStamp:       scaleState.GetBacklogStamp(),
+		PollExplorePercent: scaleState.GetPollExplorePercent(),
+		Version:            scaleState.GetTargetVersion(),
 	}
 }

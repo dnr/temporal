@@ -1898,7 +1898,7 @@ only applies to polls from clients that avoid polling drained partitions.`,
 	MatchingPartitionScaler = NewTaskQueueTypedSettingWithConverter(
 		"matching.partitionScaler",
 		ConvertSimplePartitionScalerSettings,
-		SimplePartitionScalerSettings{},
+		SimplePartitionScalerSettings{PollExplorePercent: defaultPollExplorePercent},
 		`Settings for simple partition scaler. Note: Partition scale manager is experimental.`,
 	)
 

@@ -627,6 +627,9 @@ type PartitionScaleState struct {
 	// Changes (increases) every time backlog_counts changes. See
 	// PartitionScaleInfo.backlog_stamp.
 	BacklogStamp int64 `protobuf:"fixed64,7,opt,name=backlog_stamp,json=backlogStamp,proto3" json:"backlog_stamp,omitempty"`
+	// Poll load balancing config from scaler: percent of polls that clients should send to
+	// uniformly random writable partitions.
+	PollExplorePercent int32 `protobuf:"varint,8,opt,name=poll_explore_percent,json=pollExplorePercent,proto3" json:"poll_explore_percent,omitempty"`
 	// Arbitrary state kept by the scaler implementation.
 	// (-- api-linter: core::0146::any=disabled
 	//     aip.dev/not-precedent: This is not public. --)
@@ -710,6 +713,13 @@ func (x *PartitionScaleState) GetBacklogCap() int32 {
 func (x *PartitionScaleState) GetBacklogStamp() int64 {
 	if x != nil {
 		return x.BacklogStamp
+	}
+	return 0
+}
+
+func (x *PartitionScaleState) GetPollExplorePercent() int32 {
+	if x != nil {
+		return x.PollExplorePercent
 	}
 	return 0
 }
@@ -830,7 +840,7 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\x03R\x05count\")\n" +
 	"\vSubqueueKey\x12\x1a\n" +
-	"\bpriority\x18\x01 \x01(\x05R\bpriority\"\xcd\x02\n" +
+	"\bpriority\x18\x01 \x01(\x05R\bpriority\"\xff\x02\n" +
 	"\x13PartitionScaleState\x12\x16\n" +
 	"\x06target\x18\x01 \x01(\x05R\x06target\x12\x1d\n" +
 	"\n" +
@@ -840,7 +850,8 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\x0ebacklog_counts\x18\x05 \x01(\fR\rbacklogCounts\x12\x1f\n" +
 	"\vbacklog_cap\x18\x06 \x01(\x05R\n" +
 	"backlogCap\x12#\n" +
-	"\rbacklog_stamp\x18\a \x01(\x10R\fbacklogStamp\x12F\n" +
+	"\rbacklog_stamp\x18\a \x01(\x10R\fbacklogStamp\x120\n" +
+	"\x14poll_explore_percent\x18\b \x01(\x05R\x12pollExplorePercent\x12F\n" +
 	"\x14private_scaler_state\x18d \x01(\v2\x14.google.protobuf.AnyR\x12privateScalerState\"b\n" +
 	"\x1aSimplePartitionScalerState\x12\x1d\n" +
 	"\n" +

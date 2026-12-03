@@ -47,9 +47,11 @@ type PartitionScalerInput struct {
 }
 
 type PartitionScalerDecision struct {
-	NoChange     bool       // if true, don't do anything
-	NewTarget    int        // if zero, disable managed scaling, otherwise set partition target
-	BacklogCap   int        // target cap for backlog count; must be zero when NewTarget is zero
-	PrivateState *anypb.Any // optional private state to be stored with target
-	Reason       string     // optional human-readable explanation of the decision, for logging only
+	NoChange   bool // if true, don't do anything
+	NewTarget  int  // if zero, disable managed scaling, otherwise set partition target
+	BacklogCap int  // target cap for backlog count; must be zero when NewTarget is zero
+	// percent of polls to send to random writable partitions; ignored when NewTarget is zero
+	PollExplorePercent int
+	PrivateState       *anypb.Any // optional private state to be stored with target
+	Reason             string     // optional human-readable explanation of the decision, for logging only
 }

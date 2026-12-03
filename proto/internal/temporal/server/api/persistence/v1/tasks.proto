@@ -144,6 +144,9 @@ message PartitionScaleState {
   // Changes (increases) every time backlog_counts changes. See
   // PartitionScaleInfo.backlog_stamp.
   sfixed64 backlog_stamp = 7;
+  // Poll load balancing config from scaler: percent of polls that clients should send to
+  // uniformly random writable partitions.
+  int32 poll_explore_percent = 8;
 
   // Arbitrary state kept by the scaler implementation.
   // (-- api-linter: core::0146::any=disabled

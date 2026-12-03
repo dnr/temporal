@@ -1822,6 +1822,39 @@ func (s *ScaleManagerSuite) TestBacklogCapChangePersists() {
 	}, 2*time.Second, time.Millisecond, "cap must propagate to ephemeral data")
 }
 
+// TestPollExplorePercentChangePersists verifies that a decision that only changes the poll
+// explore percent is applied and propagated.
+func (s *ScaleManagerSuite) TestPollExplorePercentChangePersists() {
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NewTarget: 3, BacklogCap: 1000, PollExplorePercent: 15})
+
+	dbWrites := make(chan *persistencespb.PartitionScaleState, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
+			dbWrites <- common.CloneProto(state)
+		}).
+		Return(nil)
+
+	var latestScaleInfo atomic.Pointer[taskqueuespb.PartitionScaleInfo]
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { latestScaleInfo.Store(common.CloneProto(info)) }).AnyTimes()
+
+	s.startManager(4, &persistencespb.PartitionScaleState{
+		Target:             3,
+		MaxTarget:          3,
+		BacklogCap:         int32(number.EncodeCompact8(1000)),
+		PollExplorePercent: 10,
+	})
+
+	s.sm.AddedTasks(3)
+	state := waitRecv(s, dbWrites, "explore-only change never persisted")
+	s.Equal(int32(15), state.PollExplorePercent)
+
+	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
+		require.Equal(t, int32(15), latestScaleInfo.Load().GetPollExplorePercent())
+	}, 2*time.Second, time.Millisecond, "explore percent must propagate to ephemeral data")
+}
+
 // TestSameTargetAndCapSkipsWrite verifies that a decision matching both the
 // current target and the current backlog cap is short-circuited (no write), and
 // that the stored backlog counts are fed into the scaler input.

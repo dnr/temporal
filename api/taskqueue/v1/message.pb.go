@@ -971,6 +971,9 @@ type PartitionScaleInfo struct {
 	// can stop polling draining partitions with zero counts. The root sets this only after it
 	// has computed all of backlog_counts this way itself.
 	DrainedEncoding bool `protobuf:"varint,7,opt,name=drained_encoding,json=drainedEncoding,proto3" json:"drained_encoding,omitempty"`
+	// Poll load balancing config from scaler: percent of polls that clients should send to
+	// uniformly random writable partitions (when load balancing polls by backlog).
+	PollExplorePercent int32 `protobuf:"varint,6,opt,name=poll_explore_percent,json=pollExplorePercent,proto3" json:"poll_explore_percent,omitempty"`
 	// version identifies a specific version of the scale state, which changes when the target
 	// number of partitions (i.e. the write count) changes. It may not change for other changes
 	// to scale state/info. This is used by the scale manager to know that a partition is
@@ -1053,6 +1056,13 @@ func (x *PartitionScaleInfo) GetDrainedEncoding() bool {
 	return false
 }
 
+func (x *PartitionScaleInfo) GetPollExplorePercent() int32 {
+	if x != nil {
+		return x.PollExplorePercent
+	}
+	return 0
+}
+
 func (x *PartitionScaleInfo) GetVersion() int64 {
 	if x != nil {
 		return x.Version
@@ -1081,8 +1091,10 @@ type ClientPartitionCounts struct {
 	// to be fully drained (per drained_encoding). Partitions may reject polls from these
 	// clients when fully drained, since the client will pick a different partition on retry.
 	AvoidsDrained bool `protobuf:"varint,9,opt,name=avoids_drained,json=avoidsDrained,proto3" json:"avoids_drained,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// See PartitionScaleInfo.poll_explore_percent.
+	PollExplorePercent int32 `protobuf:"varint,7,opt,name=poll_explore_percent,json=pollExplorePercent,proto3" json:"poll_explore_percent,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ClientPartitionCounts) Reset() {
@@ -1169,6 +1181,13 @@ func (x *ClientPartitionCounts) GetAvoidsDrained() bool {
 		return x.AvoidsDrained
 	}
 	return false
+}
+
+func (x *ClientPartitionCounts) GetPollExplorePercent() int32 {
+	if x != nil {
+		return x.PollExplorePercent
+	}
+	return 0
 }
 
 // PartitionSelfBacklog is a partition's report of its own backlog count.
@@ -1487,7 +1506,7 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x03(\v29.temporal.server.api.taskqueue.v1.EphemeralData.ByVersionR\aversion\"w\n" +
 	"\x16VersionedEphemeralData\x12C\n" +
 	"\x04data\x18\x01 \x01(\v2/.temporal.server.api.taskqueue.v1.EphemeralDataR\x04data\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion\"\xf0\x01\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\"\xa2\x02\n" +
 	"\x12PartitionScaleInfo\x12\x12\n" +
 	"\x04read\x18\x01 \x01(\x05R\x04read\x12\x14\n" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12%\n" +
@@ -1495,9 +1514,10 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\vbacklog_cap\x18\x04 \x01(\x05R\n" +
 	"backlogCap\x12#\n" +
 	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12)\n" +
-	"\x10drained_encoding\x18\a \x01(\bR\x0fdrainedEncoding\x12\x18\n" +
+	"\x10drained_encoding\x18\a \x01(\bR\x0fdrainedEncoding\x120\n" +
+	"\x14poll_explore_percent\x18\x06 \x01(\x05R\x12pollExplorePercent\x12\x18\n" +
 	"\aversion\x18\n" +
-	" \x01(\x10R\aversion\"\xd9\x02\n" +
+	" \x01(\x10R\aversion\"\x8b\x03\n" +
 	"\x15ClientPartitionCounts\x12\x12\n" +
 	"\x04read\x18\x01 \x01(\x05R\x04read\x12\x14\n" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12#\n" +
@@ -1507,7 +1527,8 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12Y\n" +
 	"\fself_backlog\x18\x06 \x01(\v26.temporal.server.api.taskqueue.v1.PartitionSelfBacklogR\vselfBacklog\x12)\n" +
 	"\x10drained_encoding\x18\b \x01(\bR\x0fdrainedEncoding\x12%\n" +
-	"\x0eavoids_drained\x18\t \x01(\bR\ravoidsDrained\"\x7f\n" +
+	"\x0eavoids_drained\x18\t \x01(\bR\ravoidsDrained\x120\n" +
+	"\x14poll_explore_percent\x18\a \x01(\x05R\x12pollExplorePercent\"\x7f\n" +
 	"\x14PartitionSelfBacklog\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12#\n" +
 	"\rbacklog_count\x18\x02 \x01(\x05R\fbacklogCount\x12\x1f\n" +

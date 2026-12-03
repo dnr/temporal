@@ -45,22 +45,22 @@ func TestTQLoadBalancer(t *testing.T) {
 	tqlb := newTaskQueueLoadBalancer(f.TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY))
 
 	// pick 4 times, each partition picked would have one poller
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
-	p3 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	p3 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 
 	// release one, and pick one, the newly picked one should have one poller
 	p3.Release()
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 
 	// pick one again, this time it should have 2 pollers
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 2, maxPollerCount(tqlb))
 }
 
@@ -78,20 +78,20 @@ func TestTQLoadBalancerForce(t *testing.T) {
 	assert.Equal(t, 2, maxPollerCount(tqlb))
 
 	// when we don't force it should balance out
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 2, maxPollerCount(tqlb))
 
 	// releasing the forced one and adding another should still be balanced
 	p1.Release()
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 2, maxPollerCount(tqlb))
 
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 3, maxPollerCount(tqlb))
 }
 
@@ -107,7 +107,7 @@ func TestLoadBalancerConcurrent(t *testing.T) {
 	for range concurrentCount {
 		go func() {
 			defer wg.Done()
-			tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+			tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 		}()
 	}
 	wg.Wait()
@@ -124,23 +124,23 @@ func TestLoadBalancer_ReducedPartitionCount(t *testing.T) {
 	f, err := tqid.NewTaskQueueFamily("fake-namespace-id", "fake-taskqueue")
 	assert.NoError(t, err)
 	tqlb := newTaskQueueLoadBalancer(f.TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY))
-	p1 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	p2 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	p1 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	p2 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 
 	partitionCount += 2 // increase partition count
-	p3 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	p4 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	p3 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	p4 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 
 	partitionCount -= 2 // reduce partition count
-	p5 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	p6 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	p5 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	p6 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 2, maxPollerCount(tqlb))
 	assert.Equal(t, 2, maxPollerCount(tqlb))
-	p7 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	p7 := tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 3, maxPollerCount(tqlb))
 
 	// release all of them and it should be ok.
@@ -152,11 +152,11 @@ func TestLoadBalancer_ReducedPartitionCount(t *testing.T) {
 	p6.Release()
 	p7.Release()
 
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 1, maxPollerCount(tqlb))
 	assert.Equal(t, 1, maxPollerCount(tqlb))
-	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0)
+	tqlb.pickReadPartition(partitionCount, partitionCount, nil, 0, 0)
 	assert.Equal(t, 2, maxPollerCount(tqlb))
 }
 
@@ -224,7 +224,7 @@ func TestTQLoadBalancerBacklogCapEnablesWeightedReads(t *testing.T) {
 	t.Run("without backlog cap", func(t *testing.T) {
 		tqlb := newTaskQueueLoadBalancer(f.TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY))
 		for range 8 {
-			tqlb.pickReadPartition(4, 4, backlogCounts, 0)
+			tqlb.pickReadPartition(4, 4, backlogCounts, 0, 0)
 		}
 		require.Equal(t, []int{2, 2, 2, 2}, tqlb.pollerCounts)
 	})
@@ -232,9 +232,23 @@ func TestTQLoadBalancerBacklogCapEnablesWeightedReads(t *testing.T) {
 	t.Run("backlog weighted", func(t *testing.T) {
 		tqlb := newTaskQueueLoadBalancer(f.TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY))
 		for range 1000 {
-			tqlb.pickReadPartition(4, 4, backlogCounts, number.EncodeCompact8(32))
+			tqlb.pickReadPartition(4, 4, backlogCounts, number.EncodeCompact8(32), 0)
 		}
 		require.Greater(t, tqlb.pollerCounts[3], 850)
+	})
+
+	t.Run("backlog weighted with exploration", func(t *testing.T) {
+		tqlb := newTaskQueueLoadBalancer(f.TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+		for range 4000 {
+			// partitions 2 and 3 are draining, so only 0 and 1 get explored
+			tqlb.pickReadPartition(4, 2, backlogCounts, number.EncodeCompact8(32), 20)
+		}
+		// expected: exploration gives 0 and 1 each 10% = 400; weighting gives each of 0-1
+		// 32/1088 of 80% = ~94, 2 nothing (drained), and 3 the rest (~3012)
+		require.InDelta(t, 494, tqlb.pollerCounts[0], 120)
+		require.InDelta(t, 494, tqlb.pollerCounts[1], 120)
+		require.Zero(t, tqlb.pollerCounts[2])
+		require.InDelta(t, 3012, tqlb.pollerCounts[3], 150)
 	})
 }
 
@@ -275,7 +289,7 @@ func TestTQLoadBalancerWeighted_RapidlyReturningPollsFollowBacklog(t *testing.T)
 			pending := make([]pendingPoll, 0, 2)
 			rng := rand.New(rand.NewSource(0))
 			for range pollCount {
-				token := tqlb.pickReadPartition(len(backlogCounts), len(backlogCounts), backlogCounts, number.EncodeCompact8(32))
+				token := tqlb.pickReadPartition(len(backlogCounts), len(backlogCounts), backlogCounts, number.EncodeCompact8(32), 0)
 				pickCounts[token.TQPartition.PartitionId()]++
 
 				stillPending := pending[:0]
@@ -335,7 +349,7 @@ func TestTQLoadBalancerWeighted_LongRunningPollsRetainCoverage(t *testing.T) {
 	}()
 
 	for range pollCount {
-		tokens = append(tokens, tqlb.pickReadPartition(len(backlogCounts), len(backlogCounts), backlogCounts, number.EncodeCompact8(32)))
+		tokens = append(tokens, tqlb.pickReadPartition(len(backlogCounts), len(backlogCounts), backlogCounts, number.EncodeCompact8(32), 0))
 	}
 
 	var totalWeight int64

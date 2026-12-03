@@ -24,8 +24,12 @@ func ConvertWildcardStringListToRegexp(in any) (*regexp.Regexp, error) {
 	return util.WildCardStringsToRegexp(patterns)
 }
 
+const defaultPollExplorePercent = 10
+
 func ConvertSimplePartitionScalerSettings(in any) (SimplePartitionScalerSettings, error) {
-	cfg, err := ConvertStructure(SimplePartitionScalerSettings{})(in)
+	cfg, err := ConvertStructure(SimplePartitionScalerSettings{
+		PollExplorePercent: defaultPollExplorePercent,
+	})(in)
 	if err != nil {
 		return SimplePartitionScalerSettings{}, err
 	}
@@ -41,6 +45,8 @@ func ConvertSimplePartitionScalerSettings(in any) (SimplePartitionScalerSettings
 		return SimplePartitionScalerSettings{}, errors.New("negative value for {Fixed,Min,Max}")
 	} else if cfg.FixedAsMultipleOfLegacy < 0 || cfg.MinAsMultipleOfLegacy < 0 || cfg.MaxAsMultipleOfLegacy < 0 {
 		return SimplePartitionScalerSettings{}, errors.New("negative value for {Fixed,Min,Max}AsMultipleOfLegacy")
+	} else if cfg.PollExplorePercent < 0 || cfg.PollExplorePercent > 100 {
+		return SimplePartitionScalerSettings{}, errors.New("PollExplorePercent must be between 0 and 100")
 	}
 	for _, t := range cfg.Ups {
 		if err := validateThreshold(t); err != nil {

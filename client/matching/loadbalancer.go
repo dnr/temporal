@@ -216,7 +216,7 @@ func (lb *defaultLoadBalancer) PickReadPartition(
 	if pc.Valid() && pc.DrainedEncoding {
 		writeCount = min(int(pc.Write), partitionCount)
 	}
-	return tqlb.pickReadPartition(partitionCount, writeCount, pc.BacklogCount, pc.BacklogCap)
+	return tqlb.pickReadPartition(partitionCount, writeCount, pc.BacklogCount, pc.BacklogCap, pc.ExplorePct)
 }
 
 func (lb *defaultLoadBalancer) getTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
@@ -245,12 +245,15 @@ func newTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
 
 // pickReadPartition picks a partition in [0, partitionCount) to poll. Partitions in
 // [writeCount, partitionCount) are draining with the drained encoding: they only get polls if
-// they have backlog.
+// they have backlog. When picking by backlog, explorePct percent of polls go to a uniformly
+// random partition in [0, writeCount) instead: writable partitions can accumulate backlog that
+// we don't know about yet, and these polls keep our view of them fresh.
 func (b *tqLoadBalancer) pickReadPartition(
 	partitionCount int,
 	writeCount int,
 	backlogCounts []number.Compact8,
 	backlogCap number.Compact8,
+	explorePct int32,
 ) *pollToken {
 	b.lock.Lock()
 	defer b.lock.Unlock()
@@ -259,11 +262,13 @@ func (b *tqLoadBalancer) pickReadPartition(
 
 	var pickedPartitionID int
 	if backlogCap > 0 && len(backlogCounts) >= partitionCount && writeCount > 0 {
-		if hasPositiveBacklog(backlogCounts[:partitionCount]) {
-			pickedPartitionID = pickPartitionByWeight(partitionCount, writeCount, backlogCounts)
-		} else {
+		if !hasPositiveBacklog(backlogCounts[:partitionCount]) {
 			// No backlog anywhere, so there's no reason to poll draining partitions.
 			pickedPartitionID = b.pickReadPartitionWithFewestPolls(writeCount)
+		} else if explorePct > 0 && rand.Int31n(100) < explorePct {
+			pickedPartitionID = rand.Intn(writeCount)
+		} else {
+			pickedPartitionID = pickPartitionByWeight(partitionCount, writeCount, backlogCounts)
 		}
 	} else {
 		pickedPartitionID = b.pickReadPartitionWithFewestPolls(partitionCount)
