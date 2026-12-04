@@ -45,6 +45,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const (
@@ -53,6 +54,95 @@ const (
 	taskQueueName      = "my-test-tq"
 	defaultPriorityTag = "3" // MatchingTaskPriorityTag(DefaultPriorityKey) with PriorityLevels=5
 )
+
+func TestQueuedTaskResumesAfterWorkerRateChange(t *testing.T) {
+	t.Parallel()
+	testQueuedTaskResumesAfterRateChange(t, false)
+}
+
+func TestQueuedTaskResumesAfterAPIRateChange(t *testing.T) {
+	t.Parallel()
+	testQueuedTaskResumesAfterRateChange(t, true)
+}
+
+func testQueuedTaskResumesAfterRateChange(t *testing.T, apiRate bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+		controller := gomock.NewController(t)
+		ns, _ := createMockNamespaceCache(controller, namespaceName)
+		taskQueue := tqid.UnsafeTaskQueueFamily(ns.ID().String(), taskQueueName).TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		partition := taskQueue.RootPartition()
+		dc := dynamicconfig.NewNoopCollection()
+		ts := clock.NewEventTimeSource().Update(time.Now())
+		ts.UseAsyncTimers(true)
+		readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc))
+		defer readiness.Stop()
+
+		userData := &mockUserDataManager{}
+		cfg := newTaskQueueConfig(taskQueue, NewConfig(dc), ns.Name())
+		pm, err := newTaskQueuePartitionManager(&matchingEngineImpl{fcReadiness: readiness}, ns, partition, cfg, logger, logger, metrics.NoopMetricsHandler, userData)
+		require.NoError(t, err)
+		defer pm.initCancel()
+		rate := pm.rateLimitManager
+		rate.Start()
+		defer rate.Stop()
+		setRate := func(rps float64) {
+			if !apiRate {
+				rate.InjectWorkerRPS(&pollMetadata{taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rps)}})
+				return
+			}
+			data := &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {Config: &taskqueuepb.TaskQueueConfig{
+						QueueRateLimit: &taskqueuepb.RateLimitConfig{RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: float32(rps)}},
+					}},
+				},
+			}}
+			userData.Lock()
+			userData.data = data
+			userData.Unlock()
+			pm.userDataChanged(data)
+		}
+		setRate(0)
+
+		matcher := newPriTaskMatcher(ctx, cfg, partition, nil, nil, nil, logger, metrics.NoopMetricsHandler, pm.fcManager,
+			func(syncMatchOutcome) {}, func() {}, func() bool { return true }, func() error { return nil })
+		defer matcher.Stop()
+		queue := NewMockphysicalTaskQueueManager(controller)
+		pm.defaultQueueFuture.Set(queue, nil)
+		reader := &priTaskReader{backlogMgr: &priBacklogManagerImpl{pqMgr: queue, metricsHandler: metrics.NoopMetricsHandler}}
+		task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
+			TaskId: 1,
+			Data:   &persistencespb.TaskInfo{CreateTime: timestamppb.New(ts.Now())},
+		}, reader.completeTask)
+		task.resetMatcherState()
+		require.NoError(t, matcher.AddTask(task))
+
+		// Keep the original poll waiting while the task is rate-limited.
+		polled := make(chan *matchResult, 1)
+		go func() {
+			polled <- matcher.data.EnqueuePollerAndWait([]context.Context{ctx}, &waitingPoller{startTime: ts.Now()})
+		}()
+		synctest.Wait()
+		require.True(t, matcher.HasWaitingPoller())
+		require.Empty(t, polled)
+
+		// The update must notify the queue once and retry the existing backlog task.
+		queue.EXPECT().UserDataChanged().Do(matcher.ReprocessAllTasks).Times(1)
+		queue.EXPECT().AddSpooledTask(task).DoAndReturn(matcher.AddTask).Times(1)
+		setRate(float64(rate.GetNumReadPartitionsForTesting())) // One token per second on this partition.
+		ts.Advance(2 * time.Second)                             // One interval plus the configured burst duration.
+		synctest.Wait()
+		require.Len(t, polled, 1)
+		result := <-polled
+		require.NoError(t, result.ctxErr)
+		require.Same(t, task, result.task)
+		task.fcTx.Close()
+	})
+}
 
 type PartitionManagerTestSuite struct {
 	suite.Suite
