@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.temporal.io/api/operatorservice/v1"
@@ -528,6 +529,7 @@ func makeTaskQueuePartitionLoadBalancedFields(reqType reflect.Type, lb loadBalan
 	}
 	loadBalance := p.SupportsPartitions() && p.IsRoot()%s`, tqp.path, nsID.path, notForwardedCondition)
 	fields["CopyRequest"] = makeCopyRequest(reqType, tqp.path)
+	fields["ForRead"] = "false"
 	fields["PickPartition"] = fmt.Sprintf(`targetPartition, _ := c.loadBalancer.PickWritePartition(p.TaskQueue(), pc)
 		p = targetPartition
 		%s.PartitionId = &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(targetPartition.PartitionId())}`, tqp.path)
@@ -554,9 +556,10 @@ func makeTaskQueueLoadBalancedFields(reqType reflect.Type, lb loadBalancedMethod
 	if lb.longPoll {
 		fields["LongPoll"] = "LongPoll"
 	}
+	fields["ForRead"] = strconv.FormatBool(lb.read)
 	if lb.read {
 		fields["PickPartition"] = fmt.Sprintf(`
-		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc)
+		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc, tqlb)
 		p = token.TQPartition
 		%s.Name = p.RpcName()
 		if release := token.Release; release != nil {
@@ -791,7 +794,7 @@ func (c *clientImpl) {{.Method}}(
 	opts ...grpc.CallOption,
 ) ({{.ResponseType}}, error) {
 	{{.ResolvePartition}}
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.do{{.Method}})
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, {{.ForRead}}, request, opts, c.do{{.Method}})
 }
 
 func (c *clientImpl) do{{.Method}}(
@@ -799,6 +802,7 @@ func (c *clientImpl) do{{.Method}}(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request {{.RequestType}},
 	opts []grpc.CallOption,
 ) ({{.ResponseType}}, error) {

@@ -73,7 +73,7 @@ func (l *testLoadBalancer) PickWritePartition(*tqid.TaskQueue, PartitionCounts) 
 	return l.writePartition, l.writeEstimate
 }
 
-func (l *testLoadBalancer) PickReadPartition(*tqid.TaskQueue, PartitionCounts) *pollToken {
+func (l *testLoadBalancer) PickReadPartition(*tqid.TaskQueue, PartitionCounts, *tqLoadBalancer) *pollToken {
 	l.readCalls++
 	return l.readToken
 }
@@ -137,6 +137,7 @@ func TestDoGrantEagerDispatch_LoadBalancedRoot(t *testing.T) {
 		taskQueue.RootPartition(),
 		true,
 		PartitionCounts{Read: 4, Write: 4},
+		nil,
 		request,
 		nil,
 	)
@@ -176,6 +177,7 @@ func TestDoGrantEagerDispatch_DirectPartition(t *testing.T) {
 		directPartition,
 		false,
 		PartitionCounts{Read: 4, Write: 4},
+		nil,
 		request,
 		nil,
 	)
@@ -216,6 +218,7 @@ func TestDoAddWorkflowTask_LoadBalancedRoot(t *testing.T) {
 		taskQueue.RootPartition(),
 		true,
 		PartitionCounts{Read: 4, Write: 4},
+		nil,
 		request,
 		nil,
 	)
@@ -232,8 +235,7 @@ func TestDoPollWorkflowTaskQueue_LoadBalancedRoot(t *testing.T) {
 	taskQueue := testTaskQueue(t, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	selectedPartition := taskQueue.NormalPartition(2)
 	partitionBalancer := &tqLoadBalancer{
-		taskQueue:    taskQueue,
-		pollerCounts: []int{0, 0, 1, 0},
+		pollerCounts: []int32{0, 0, 1, 0},
 	}
 	cache := &testClientCache{client: serviceClient}
 	loadBalancer := &testLoadBalancer{readToken: &pollToken{
@@ -279,6 +281,7 @@ func TestDoPollWorkflowTaskQueue_LoadBalancedRoot(t *testing.T) {
 		taskQueue.RootPartition(),
 		true,
 		PartitionCounts{Read: 4, Write: 4},
+		partitionBalancer,
 		request,
 		nil,
 	)

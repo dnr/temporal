@@ -39,10 +39,12 @@ type (
 		) (*tqid.NormalPartition, int)
 
 		// PickReadPartition returns the task queue partition to send a poller to.
-		// Input is name of the original task queue as specified by caller.
+		// Input is name of the original task queue as specified by caller, and the client's
+		// state for tracking outstanding polls on that task queue.
 		PickReadPartition(
 			taskQueue *tqid.TaskQueue,
 			pc PartitionCounts,
+			tqlb *tqLoadBalancer,
 		) *pollToken
 	}
 
@@ -51,16 +53,14 @@ type (
 		nReadPartitions   dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		nWritePartitions  dynamicconfig.IntPropertyFnWithTaskQueueFilter
 		testHooks         testhooks.TestHooks
-
-		lock         sync.RWMutex
-		taskQueueLBs map[tqid.TaskQueue]*tqLoadBalancer
 	}
 
-	// Keeps track of polls per partition. Sends a poll to the partition with the fewest polls
+	// tqLoadBalancer keeps track of outstanding polls per partition for one task queue. It's
+	// part of the client's per-task queue state (see taskQueueState). The zero value is ready
+	// to use.
 	tqLoadBalancer struct {
-		taskQueue    *tqid.TaskQueue
-		pollerCounts []int // keep track of poller count of each partition
 		lock         sync.Mutex
+		pollerCounts []int32 // keep track of poller count of each partition
 	}
 
 	pollToken struct {
@@ -81,7 +81,6 @@ func NewLoadBalancer(
 		nReadPartitions:   dynamicconfig.MatchingNumTaskqueueReadPartitions.Get(dc),
 		nWritePartitions:  dynamicconfig.MatchingNumTaskqueueWritePartitions.Get(dc),
 		testHooks:         testHooks,
-		taskQueueLBs:      make(map[tqid.TaskQueue]*tqLoadBalancer),
 	}
 	return lb
 }
@@ -192,8 +191,11 @@ func pickPartitionByGap(counts []number.Compact8, gap0, backlogCap, total int64)
 func (lb *defaultLoadBalancer) PickReadPartition(
 	taskQueue *tqid.TaskQueue,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 ) *pollToken {
-	tqlb := lb.getTaskQueueLoadBalancer(taskQueue)
+	if tqlb == nil {
+		tqlb = &tqLoadBalancer{} // shouldn't happen, but don't crash
+	}
 
 	// For read path it's safer to return global default partition count instead of root partition, when we fail to
 	// map namespace ID to name.
@@ -207,7 +209,7 @@ func (lb *defaultLoadBalancer) PickReadPartition(
 	}
 
 	if n, ok := testhooks.Get(lb.testHooks, testhooks.MatchingLBForceReadPartition, namespace.ID(taskQueue.NamespaceId())); ok {
-		return tqlb.forceReadPartition(partitionCount, n)
+		return tqlb.newPollToken(taskQueue, tqlb.forceReadPartition(partitionCount, n))
 	}
 
 	// Only treat partitions as draining (no polls if their count is zero) if we know the
@@ -216,30 +218,14 @@ func (lb *defaultLoadBalancer) PickReadPartition(
 	if pc.Valid() && pc.DrainedEncoding {
 		writeCount = min(int(pc.Write), partitionCount)
 	}
-	return tqlb.pickReadPartition(partitionCount, writeCount, pc.BacklogCount, pc.BacklogCap, pc.ExplorePct)
+	partitionID := tqlb.pickReadPartition(partitionCount, writeCount, pc.BacklogCount, pc.BacklogCap, pc.ExplorePct)
+	return tqlb.newPollToken(taskQueue, partitionID)
 }
 
-func (lb *defaultLoadBalancer) getTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
-	lb.lock.RLock()
-	tqlb, ok := lb.taskQueueLBs[*tq]
-	lb.lock.RUnlock()
-	if ok {
-		return tqlb
-	}
-
-	lb.lock.Lock()
-	tqlb, ok = lb.taskQueueLBs[*tq]
-	if !ok {
-		tqlb = newTaskQueueLoadBalancer(tq)
-		lb.taskQueueLBs[*tq] = tqlb
-	}
-	lb.lock.Unlock()
-	return tqlb
-}
-
-func newTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
-	return &tqLoadBalancer{
-		taskQueue: tq,
+func (b *tqLoadBalancer) newPollToken(taskQueue *tqid.TaskQueue, partitionID int) *pollToken {
+	return &pollToken{
+		TQPartition: taskQueue.NormalPartition(partitionID),
+		balancer:    b,
 	}
 }
 
@@ -254,7 +240,7 @@ func (b *tqLoadBalancer) pickReadPartition(
 	backlogCounts []number.Compact8,
 	backlogCap number.Compact8,
 	explorePct int32,
-) *pollToken {
+) int {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
@@ -275,11 +261,7 @@ func (b *tqLoadBalancer) pickReadPartition(
 	}
 
 	b.pollerCounts[pickedPartitionID]++
-
-	return &pollToken{
-		TQPartition: b.taskQueue.NormalPartition(pickedPartitionID),
-		balancer:    b,
-	}
+	return pickedPartitionID
 }
 
 func hasPositiveBacklog(backlogCounts []number.Compact8) bool {
@@ -315,18 +297,14 @@ func readPartitionWeight(backlogCount number.Compact8, draining bool) int64 {
 	return number.DecodeCompact8(backlogCount) + readPartitionWeightFloor
 }
 
-func (b *tqLoadBalancer) forceReadPartition(partitionCount, partitionID int) *pollToken {
+func (b *tqLoadBalancer) forceReadPartition(partitionCount, partitionID int) int {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
 	b.ensurePartitionCountLocked(max(partitionCount, partitionID+1))
 
 	b.pollerCounts[partitionID]++
-
-	return &pollToken{
-		TQPartition: b.taskQueue.NormalPartition(partitionID),
-		balancer:    b,
-	}
+	return partitionID
 }
 
 // caller to ensure that lock is obtained before call this function

@@ -31,16 +31,16 @@ const estimatedTasksAllPartitionsHeaderName = "etap"
 // partitions received since that snapshot. Slices are shared between copies and must not be
 // mutated.
 type PartitionCounts struct {
-	Read, Write  int32
-	BacklogCap   number.Compact8
-	BacklogCount []number.Compact8
-	BacklogStamp int64
+	Read, Write int32
+	BacklogCap  number.Compact8
 	// DrainedEncoding means that zero backlog counts for draining partitions (id >= Write)
 	// mean that the partition is fully drained (see PartitionScaleInfo.drained_encoding).
 	DrainedEncoding bool
 	// ExplorePct is the percent of polls to send to uniformly random writable partitions
 	// when picking read partitions by backlog.
-	ExplorePct int32
+	ExplorePct   int32
+	BacklogCount []number.Compact8
+	BacklogStamp int64
 }
 
 // SelfBacklog is a partition's report of its own backlog count, sent in trailers.
@@ -233,16 +233,21 @@ func parsePartitionCountsFromTrailer(trailer metadata.MD) (PartitionCounts, *Sel
 
 // invokeWithPartitionCounts wraps a partition-aware matchingservice RPC call:
 // - if not load-balancing, does the call directly
-// - constructs the cache key
+// - constructs the cache key and finds the task queue's state
 // - attaches the client's cached counts to the outgoing request (as header)
 // - updates the cache from the server's response (trailer)
 // - retries once if it receives StalePartitionCounts error
+//
+// forRead should be true for polls: they always need task queue state for tracking
+// outstanding polls (passed to op as tqlb). For writes, tqlb is nil, and we only create state
+// for task queues where the server sends partition counts.
 func invokeWithPartitionCounts[Req, Res any](
 	ctx context.Context,
 	logger log.Logger,
 	cache *partitionCache,
 	p tqid.Partition,
 	loadBalance bool,
+	forRead bool,
 	request Req,
 	opts []grpc.CallOption,
 	op func(
@@ -250,6 +255,7 @@ func invokeWithPartitionCounts[Req, Res any](
 		p tqid.Partition,
 		loadBalance bool,
 		pc PartitionCounts,
+		tqlb *tqLoadBalancer,
 		request Req,
 		opts []grpc.CallOption,
 	) (Res, error),
@@ -258,7 +264,7 @@ func invokeWithPartitionCounts[Req, Res any](
 		// If we're not load balancing then we're directed to a specific partition and we can
 		// just do the call directly. Note that any non-partition-aware kind will always end up
 		// with loadBalance == false here.
-		return op(ctx, p, loadBalance, PartitionCounts{}, request, opts)
+		return op(ctx, p, loadBalance, PartitionCounts{}, nil, request, opts)
 	}
 
 	pkey := cache.makeKey(p.NamespaceId(), p.TaskQueue().Name(), p.TaskType())
@@ -269,13 +275,18 @@ func invokeWithPartitionCounts[Req, Res any](
 
 	// get current idea of partition counts. if missing from the cache, this will send zeros
 	// for counts, which the server will always accept as not-stale.
-	pc := cache.lookup(pkey)
+	tqs := cache.get(pkey, forRead)
+	pc := tqs.getCounts()
+	var tqlb *tqLoadBalancer
+	if forRead {
+		tqlb = tqs.loadBalancer()
+	}
 
 	for attempt := 0; ; attempt++ {
-		res, err := op(pc.appendToOutgoingContext(ctx), p, loadBalance, pc, request, opts)
+		res, err := op(pc.appendToOutgoingContext(ctx), p, loadBalance, pc, tqlb, request, opts)
 
 		// update cache on trailer on both success and error. if the trailer has no data,
-		// this removes the key from the cache.
+		// this clears the counts.
 		newPc, self, parseErr := parsePartitionCountsFromTrailer(trailer)
 		trailer = nil
 		if parseErr != nil {
@@ -283,7 +294,14 @@ func invokeWithPartitionCounts[Req, Res any](
 			// continue with zero value for newPc
 			newPc, self = PartitionCounts{}, nil
 		}
-		pc = cache.merge(pkey, newPc, self)
+		if tqs == nil {
+			tqs = cache.get(pkey, newPc.Valid())
+		}
+		if tqs != nil {
+			pc = tqs.merge(newPc, self)
+		} else {
+			pc = PartitionCounts{}
+		}
 
 		if _, ok := errors.AsType[*serviceerrors.StalePartitionCounts](err); ok && attempt == 0 {
 			// if we got a StalePartitionCounts on the first attempt, retry once

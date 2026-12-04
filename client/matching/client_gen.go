@@ -28,7 +28,7 @@ func (c *clientImpl) AddActivityTask(
 		enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 		request.GetForwardInfo().GetSourcePartition(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doAddActivityTask)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, false, request, opts, c.doAddActivityTask)
 }
 
 func (c *clientImpl) doAddActivityTask(
@@ -36,6 +36,7 @@ func (c *clientImpl) doAddActivityTask(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.AddActivityTaskRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.AddActivityTaskResponse, error) {
@@ -86,7 +87,7 @@ func (c *clientImpl) AddWorkflowTask(
 		enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 		request.GetForwardInfo().GetSourcePartition(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doAddWorkflowTask)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, false, request, opts, c.doAddWorkflowTask)
 }
 
 func (c *clientImpl) doAddWorkflowTask(
@@ -94,6 +95,7 @@ func (c *clientImpl) doAddWorkflowTask(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.AddWorkflowTaskRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.AddWorkflowTaskResponse, error) {
@@ -397,7 +399,7 @@ func (c *clientImpl) DispatchNexusTask(
 		enumspb.TASK_QUEUE_TYPE_NEXUS,
 		request.GetForwardInfo().GetSourcePartition(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doDispatchNexusTask)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, false, request, opts, c.doDispatchNexusTask)
 }
 
 func (c *clientImpl) doDispatchNexusTask(
@@ -405,6 +407,7 @@ func (c *clientImpl) doDispatchNexusTask(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.DispatchNexusTaskRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.DispatchNexusTaskResponse, error) {
@@ -597,7 +600,7 @@ func (c *clientImpl) GrantEagerDispatch(
 		return nil, serviceerror.NewInvalidArgument("load balanced requests only support normal task queue partitions")
 	}
 	loadBalance := p.SupportsPartitions() && p.IsRoot()
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doGrantEagerDispatch)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, false, request, opts, c.doGrantEagerDispatch)
 }
 
 func (c *clientImpl) doGrantEagerDispatch(
@@ -605,6 +608,7 @@ func (c *clientImpl) doGrantEagerDispatch(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.GrantEagerDispatchRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.GrantEagerDispatchResponse, error) {
@@ -704,7 +708,7 @@ func (c *clientImpl) PollActivityTaskQueue(
 		enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 		request.GetForwardedSource(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doPollActivityTaskQueue)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, true, request, opts, c.doPollActivityTaskQueue)
 }
 
 func (c *clientImpl) doPollActivityTaskQueue(
@@ -712,6 +716,7 @@ func (c *clientImpl) doPollActivityTaskQueue(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.PollActivityTaskQueueRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.PollActivityTaskQueueResponse, error) {
@@ -742,7 +747,7 @@ func (c *clientImpl) doPollActivityTaskQueue(
 			Conditions:      request.Conditions,
 		}
 
-		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc)
+		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc, tqlb)
 		p = token.TQPartition
 		request.GetPollRequest().GetTaskQueue().Name = p.RpcName()
 		if release := token.Release; release != nil {
@@ -769,7 +774,7 @@ func (c *clientImpl) PollNexusTaskQueue(
 		enumspb.TASK_QUEUE_TYPE_NEXUS,
 		request.GetForwardedSource(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doPollNexusTaskQueue)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, true, request, opts, c.doPollNexusTaskQueue)
 }
 
 func (c *clientImpl) doPollNexusTaskQueue(
@@ -777,6 +782,7 @@ func (c *clientImpl) doPollNexusTaskQueue(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.PollNexusTaskQueueRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.PollNexusTaskQueueResponse, error) {
@@ -805,7 +811,7 @@ func (c *clientImpl) doPollNexusTaskQueue(
 			Conditions:      request.Conditions,
 		}
 
-		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc)
+		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc, tqlb)
 		p = token.TQPartition
 		request.GetRequest().GetTaskQueue().Name = p.RpcName()
 		if release := token.Release; release != nil {
@@ -832,7 +838,7 @@ func (c *clientImpl) PollWorkflowTaskQueue(
 		enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 		request.GetForwardedSource(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doPollWorkflowTaskQueue)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, true, request, opts, c.doPollWorkflowTaskQueue)
 }
 
 func (c *clientImpl) doPollWorkflowTaskQueue(
@@ -840,6 +846,7 @@ func (c *clientImpl) doPollWorkflowTaskQueue(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.PollWorkflowTaskQueueRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
@@ -871,7 +878,7 @@ func (c *clientImpl) doPollWorkflowTaskQueue(
 			Conditions:      request.Conditions,
 		}
 
-		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc)
+		token := c.loadBalancer.PickReadPartition(p.TaskQueue(), pc, tqlb)
 		p = token.TQPartition
 		request.GetPollRequest().GetTaskQueue().Name = p.RpcName()
 		if release := token.Release; release != nil {
@@ -898,7 +905,7 @@ func (c *clientImpl) QueryWorkflow(
 		enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 		request.GetForwardInfo().GetSourcePartition(),
 	)
-	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, request, opts, c.doQueryWorkflow)
+	return invokeWithPartitionCounts(ctx, c.logger, c.partitionCache, p, loadBalance, false, request, opts, c.doQueryWorkflow)
 }
 
 func (c *clientImpl) doQueryWorkflow(
@@ -906,6 +913,7 @@ func (c *clientImpl) doQueryWorkflow(
 	p tqid.Partition,
 	loadBalance bool,
 	pc PartitionCounts,
+	tqlb *tqLoadBalancer,
 	request *matchingservice.QueryWorkflowRequest,
 	opts []grpc.CallOption,
 ) (*matchingservice.QueryWorkflowResponse, error) {

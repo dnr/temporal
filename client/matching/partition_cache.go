@@ -17,8 +17,10 @@ const partitionCacheNumShards = 8
 // How long for a full rotation of the cache.
 const partitionCacheRotateInterval = time.Hour
 
-// partitionCache is a cache of PartitionCounts values for task queues.
-// It uses a sharded map+mutex and periodic rotation for efficiency.
+// partitionCache is a cache of client state for task queues: partition counts learned from
+// trailers, and outstanding polls for read load balancing.
+// It uses a sharded map+mutex and periodic rotation for efficiency. Entries that aren't used
+// for a full rotation interval are dropped.
 type partitionCache struct {
 	shards [partitionCacheNumShards]partitionCacheShard
 
@@ -28,9 +30,21 @@ type partitionCache struct {
 
 type partitionCacheShard struct {
 	lock   sync.RWMutex
-	active map[string]PartitionCounts
-	prev   map[string]PartitionCounts
+	active map[string]*taskQueueState
+	prev   map[string]*taskQueueState
 	_      [64 - 24 - 8 - 8]byte // force to different cache lines to eliminate false sharing
+}
+
+// taskQueueState is the matching client's state for one task queue (of one type).
+//
+// Entries are only dropped from the cache after not being used for a full rotation interval,
+// which is much longer than any RPC, so anyone holding a *taskQueueState for the duration of
+// an RPC (e.g. a poll that will release its partition) can keep using it.
+type taskQueueState struct {
+	lock   sync.Mutex
+	counts PartitionCounts // merged view from trailers (see PartitionCounts.mergeTrailer)
+
+	lb tqLoadBalancer // outstanding polls, for read load balancing (has its own lock)
 }
 
 // newPartitionCache returns a new partitionCache. Start() must be called before using it.
@@ -94,82 +108,99 @@ func (*partitionCache) shardFromKey(key string) int {
 	return shard % partitionCacheNumShards
 }
 
+// get returns the state for key. If there's no state for key, it creates it if create is true,
+// otherwise returns nil.
+func (c *partitionCache) get(key string, create bool) *taskQueueState {
+	return c.shards[c.shardFromKey(key)].get(key, create)
+}
+
+// lookup returns the partition counts for key, or the zero value if there are none.
 func (c *partitionCache) lookup(key string) PartitionCounts {
-	return c.shards[c.shardFromKey(key)].lookup(key)
+	return c.get(key, false).getCounts()
 }
 
+// put replaces the partition counts for key.
 func (c *partitionCache) put(key string, pc PartitionCounts) {
-	c.shards[c.shardFromKey(key)].put(key, pc)
+	if e := c.get(key, pc.Valid()); e != nil {
+		e.setCounts(pc)
+	}
 }
 
-// merge merges counts from a trailer (and optionally a self-report) into the cached value for
-// key (see PartitionCounts.mergeTrailer), and returns the new value.
-func (c *partitionCache) merge(key string, t PartitionCounts, self *SelfBacklog) PartitionCounts {
-	return c.shards[c.shardFromKey(key)].merge(key, t, self)
-}
-
-func (s *partitionCacheShard) merge(key string, t PartitionCounts, self *SelfBacklog) PartitionCounts {
-	// fast path: most trailers don't change anything
+func (s *partitionCacheShard) get(key string, create bool) *taskQueueState {
 	s.lock.RLock()
-	cur, inActive := s.active[key]
+	e := s.active[key]
 	s.lock.RUnlock()
-	merged := cur.mergeTrailer(t, self)
-	if inActive && merged.Equal(cur) {
-		return cur
+	if e != nil {
+		return e
 	}
 
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	cur, ok := s.active[key]
-	if !ok {
-		cur = s.prev[key]
-	}
-	merged = cur.mergeTrailer(t, self)
-	if merged.Valid() {
-		s.active[key] = merged
+	if e = s.active[key]; e != nil {
+		return e
+	} else if e = s.prev[key]; e != nil {
+		delete(s.prev, key) // promote to active
+	} else if create {
+		e = &taskQueueState{}
 	} else {
-		// invalid PartitionCounts means disable this mechanism, so remove this key entirely
-		delete(s.active, key)
+		return nil
 	}
-	delete(s.prev, key)
-	return merged
-}
-
-func (s *partitionCacheShard) lookup(key string) PartitionCounts {
-	s.lock.RLock()
-	if pc, ok := s.active[key]; ok {
-		s.lock.RUnlock()
-		return pc
-	} else if pc, ok := s.prev[key]; ok {
-		s.lock.RUnlock()
-		s.put(key, pc) // promote to active
-		return pc
-	}
-	s.lock.RUnlock()
-	return PartitionCounts{}
-}
-
-func (s *partitionCacheShard) put(key string, pc PartitionCounts) {
-	s.lock.Lock()
-	if pc.Valid() {
-		s.active[key] = pc
-	} else {
-		// invalid PartitionCounts means disable this mechanism, so remove this key entirely
-		delete(s.active, key)
-	}
-	delete(s.prev, key)
-	s.lock.Unlock()
+	s.active[key] = e
+	return e
 }
 
 func (s *partitionCacheShard) rotate() {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.prev = s.active
-	s.active = make(map[string]PartitionCounts)
+	s.active = make(map[string]*taskQueueState)
 }
 
 func (s *partitionCacheShard) size() int {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
 	return len(s.prev) + len(s.active)
+}
+
+// getCounts returns the current partition counts. It's safe to call on a nil receiver, which
+// returns the zero value.
+func (e *taskQueueState) getCounts() PartitionCounts {
+	if e == nil {
+		return PartitionCounts{}
+	}
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	return e.counts
+}
+
+// setCounts replaces the partition counts. Invalid counts mean the server disabled this
+// mechanism, so they're stored as the zero value.
+func (e *taskQueueState) setCounts(pc PartitionCounts) {
+	if !pc.Valid() {
+		pc = PartitionCounts{}
+	}
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	e.counts = pc
+}
+
+// merge merges counts from a trailer (and optionally a self-report) into the current counts
+// (see PartitionCounts.mergeTrailer), and returns the new value.
+func (e *taskQueueState) merge(t PartitionCounts, self *SelfBacklog) PartitionCounts {
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	merged := e.counts.mergeTrailer(t, self)
+	if !merged.Valid() {
+		merged = PartitionCounts{}
+	}
+	e.counts = merged
+	return merged
+}
+
+// loadBalancer returns the poll tracking state, or nil for a nil receiver.
+func (e *taskQueueState) loadBalancer() *tqLoadBalancer {
+	if e == nil {
+		return nil
+	}
+	return &e.lb
 }

@@ -57,14 +57,14 @@ func TestInvokeWithPartitionCounts_CacheMissSuccess(t *testing.T) {
 	serverPC := PartitionCounts{Read: 4, Write: 4}
 
 	calls := 0
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		calls++
 		require.Equal(t, PartitionCounts{}, pc) // cache miss
 		setTrailerInOpts(opts, serverPC)
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 	require.Equal(t, "ok", res.value)
 	require.Equal(t, 1, calls)
@@ -81,14 +81,14 @@ func TestInvokeWithPartitionCounts_CacheHitSuccess(t *testing.T) {
 	cachedPC := PartitionCounts{Read: 4, Write: 4}
 	cache.put(pkey, cachedPC)
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		require.Equal(t, cachedPC, pc)
 		// server confirms same counts
 		setTrailerInOpts(opts, cachedPC)
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 	require.Equal(t, "ok", res.value)
 	require.Equal(t, cachedPC, cache.lookup(pkey))
@@ -102,13 +102,13 @@ func TestInvokeWithPartitionCounts_ServerUpdatesCount(t *testing.T) {
 	cache.put(pkey, PartitionCounts{Read: 4, Write: 4})
 	newPC := PartitionCounts{Read: 8, Write: 8}
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		// server returns different counts
 		setTrailerInOpts(opts, newPC)
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 
 	// cache should be updated
@@ -123,7 +123,7 @@ func TestInvokeWithPartitionCounts_StaleRetry_Succeeds(t *testing.T) {
 	serverPC := PartitionCounts{Read: 8, Write: 8}
 
 	calls := 0
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		calls++
 		setTrailerInOpts(opts, serverPC)
 		if calls == 1 {
@@ -134,7 +134,7 @@ func TestInvokeWithPartitionCounts_StaleRetry_Succeeds(t *testing.T) {
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 	require.Equal(t, "ok", res.value)
 	require.Equal(t, 2, calls)
@@ -148,7 +148,7 @@ func TestInvokeWithPartitionCounts_StaleRetry_Fails(t *testing.T) {
 	serverPC := PartitionCounts{Read: 8, Write: 8}
 
 	calls := 0
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		calls++
 		setTrailerInOpts(opts, serverPC)
 		if calls == 1 {
@@ -158,7 +158,7 @@ func TestInvokeWithPartitionCounts_StaleRetry_Fails(t *testing.T) {
 		return nil, errors.New("error")
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.Error(t, err)
 	require.Equal(t, 2, calls)
 }
@@ -171,14 +171,14 @@ func TestInvokeWithPartitionCounts_OtherErrorNoRetry(t *testing.T) {
 	serverPC := PartitionCounts{Read: 4, Write: 4}
 
 	calls := 0
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		calls++
 		// even on error, server sends trailer
 		setTrailerInOpts(opts, serverPC)
 		return nil, errors.New("error")
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.Error(t, err)
 	require.Equal(t, 1, calls) // no retry
 
@@ -193,13 +193,13 @@ func TestInvokeWithPartitionCounts_ZeroTrailerRemovesCache(t *testing.T) {
 	pkey := cache.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	cache.put(pkey, PartitionCounts{Read: 4, Write: 4})
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		// server signals "dynamic partitioning off"
 		setTrailerInOpts(opts, PartitionCounts{Read: 0, Write: 0})
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 
 	// cache entry should be removed
@@ -214,12 +214,12 @@ func TestInvokeWithPartitionCounts_NoTrailerRemovesCache(t *testing.T) {
 	originalPC := PartitionCounts{Read: 4, Write: 4}
 	cache.put(pkey, originalPC)
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		// no trailer set
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 
 	// cache entry should be removed
@@ -234,7 +234,7 @@ func TestInvokeWithPartitionCounts_ParseErrorRemovesCache(t *testing.T) {
 	originalPC := PartitionCounts{Read: 4, Write: 4}
 	cache.put(pkey, originalPC)
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, req *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		for _, opt := range opts {
 			if t, ok := opt.(grpc.TrailerCallOption); ok {
 				*t.TrailerAddr = metadata.Pairs(partitionCountsTrailerName, "this is an invalid proto message")
@@ -243,7 +243,7 @@ func TestInvokeWithPartitionCounts_ParseErrorRemovesCache(t *testing.T) {
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 
 	// cache entry should be removed
@@ -258,7 +258,7 @@ func TestInvokeWithPartitionCounts_OutgoingContextHasHeader(t *testing.T) {
 	cachedPC := PartitionCounts{Read: 6, Write: 4}
 	cache.put(pkey, cachedPC)
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, _ PartitionCounts, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, _ PartitionCounts, _ *tqLoadBalancer, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		// verify the outgoing context has the partition counts header
 		md, ok := metadata.FromOutgoingContext(ctx)
 		require.True(t, ok)
@@ -273,7 +273,7 @@ func TestInvokeWithPartitionCounts_OutgoingContextHasHeader(t *testing.T) {
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 }
 
@@ -287,7 +287,7 @@ func TestInvokeWithPartitionCounts_NoLoadBalanceSkipsNegotiation(t *testing.T) {
 	cache.put(pkey, cachedPC)
 
 	calls := 0
-	op := func(ctx context.Context, _ tqid.Partition, loadBalance bool, pc PartitionCounts, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, loadBalance bool, pc PartitionCounts, _ *tqLoadBalancer, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		calls++
 		require.False(t, loadBalance)
 		require.Equal(t, PartitionCounts{}, pc) // no cached counts consulted
@@ -301,7 +301,7 @@ func TestInvokeWithPartitionCounts_NoLoadBalanceSkipsNegotiation(t *testing.T) {
 
 	// note the trailer capture opt is never added, so setTrailerInOpts above is a no-op; the point
 	// is that the cache is left untouched.
-	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), false, &iwpcReq{}, nil, op)
+	res, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), false, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 	require.Equal(t, "ok", res.value)
 	require.Equal(t, 1, calls)
@@ -316,12 +316,12 @@ func TestInvokeWithPartitionCounts_MergesSelfBacklog(t *testing.T) {
 	rootPC := PartitionCounts{Read: 3, Write: 3, BacklogCap: 50, BacklogCount: []byte{10, 20, 30}, BacklogStamp: 100}
 	cache.put(pkey, rootPC)
 
-	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
+	op := func(ctx context.Context, _ tqid.Partition, _ bool, pc PartitionCounts, _ *tqLoadBalancer, _ *iwpcReq, opts []grpc.CallOption) (*iwpcRes, error) {
 		setTrailerWithSelfInOpts(opts, rootPC, &SelfBacklog{PartitionID: 1, BacklogCount: 5, SampleTime: 150})
 		return &iwpcRes{value: "ok"}, nil
 	}
 
-	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, &iwpcReq{}, nil, op)
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, op)
 	require.NoError(t, err)
 
 	got := cache.lookup(pkey)
@@ -462,4 +462,34 @@ func TestClientAvoidsDrainedPartitions(t *testing.T) {
 	require.True(t, ClientAvoidsDrainedPartitions(toIncoming(ctx)))
 	// older clients
 	require.False(t, ClientAvoidsDrainedPartitions(context.Background()))
+}
+
+func TestInvokeWithPartitionCounts_TaskQueueState(t *testing.T) {
+	t.Parallel()
+	cache := newTestCache(t)
+	pkey := cache.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+
+	var gotTqlb *tqLoadBalancer
+	noTrailer := func(ctx context.Context, _ tqid.Partition, _ bool, _ PartitionCounts, tqlb *tqLoadBalancer, _ *iwpcReq, _ []grpc.CallOption) (*iwpcRes, error) {
+		gotTqlb = tqlb
+		return &iwpcRes{value: "ok"}, nil
+	}
+
+	// writes without partition counts don't create state
+	_, err := invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, false, &iwpcReq{}, nil, noTrailer)
+	require.NoError(t, err)
+	require.Nil(t, gotTqlb)
+	require.Nil(t, cache.get(pkey, false))
+
+	// reads always get state, even without partition counts
+	_, err = invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, true, &iwpcReq{}, nil, noTrailer)
+	require.NoError(t, err)
+	require.NotNil(t, gotTqlb)
+	require.Same(t, cache.get(pkey, false).loadBalancer(), gotTqlb)
+
+	// and keep using the same state
+	first := gotTqlb
+	_, err = invokeWithPartitionCounts(context.Background(), log.NewNoopLogger(), cache, testPartition(), true, true, &iwpcReq{}, nil, noTrailer)
+	require.NoError(t, err)
+	require.Same(t, first, gotTqlb)
 }

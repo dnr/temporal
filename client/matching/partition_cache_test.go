@@ -36,7 +36,7 @@ func TestPartitionCache_BasicPutLookup(t *testing.T) {
 	keyc := c.makeKey(testNsID, "nonexistent", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	require.Equal(t, PartitionCounts{}, c.lookup(keyc))
 
-	// invalid PartitionCounts removes
+	// invalid PartitionCounts clears counts
 	c.put(key, PartitionCounts{Read: -3, Write: -5})
 	require.Equal(t, PartitionCounts{}, c.lookup(key))
 }
@@ -94,4 +94,58 @@ func TestPartitionCache_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 	// no panic or data races detected
+}
+
+func TestPartitionCache_StatePerTaskQueue(t *testing.T) {
+	t.Parallel()
+	c := newPartitionCache(metrics.NoopMetricsHandler)
+	c.Start()
+	defer c.Stop()
+
+	key := c.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	require.Nil(t, c.get(key, false), "get without create doesn't create state")
+
+	s := c.get(key, true)
+	require.NotNil(t, s)
+	require.Same(t, s, c.get(c.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW), false),
+		"state should be based on the key content")
+	require.NotSame(t, s, c.get(c.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_ACTIVITY), true),
+		"separate state should be created for each task type")
+	require.NotSame(t, s, c.get(c.makeKey(testNsID, "other-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW), true),
+		"separate state should be created for each task queue")
+}
+
+func TestPartitionCache_InvalidCountsKeepPollState(t *testing.T) {
+	t.Parallel()
+	c := newPartitionCache(metrics.NoopMetricsHandler)
+	c.Start()
+	defer c.Stop()
+
+	key := c.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	s := c.get(key, true)
+	s.merge(PartitionCounts{Read: 4, Write: 4}, nil)
+	s.loadBalancer().pickReadPartition(4, 4, nil, 0, 0)
+
+	// server disables partition counts: counts are cleared, but outstanding polls are kept
+	require.Equal(t, PartitionCounts{}, s.merge(PartitionCounts{}, nil))
+	require.Equal(t, PartitionCounts{}, c.lookup(key))
+	require.Same(t, s, c.get(key, false))
+	require.Equal(t, 1, maxPollerCount(s.loadBalancer()))
+}
+
+func TestPartitionCache_RotateKeepsStateInUse(t *testing.T) {
+	t.Parallel()
+	c := newPartitionCache(metrics.NoopMetricsHandler)
+	c.Start()
+	defer c.Stop()
+
+	key := c.makeKey(testNsID, "my-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	shard := &c.shards[c.shardFromKey(key)]
+	s := c.get(key, true)
+
+	shard.rotate()
+	require.Same(t, s, c.get(key, false), "used state is promoted from prev")
+	shard.rotate()
+	shard.rotate()
+	require.Nil(t, c.get(key, false), "unused state is dropped after two rotations")
 }
