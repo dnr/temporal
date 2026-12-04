@@ -187,10 +187,11 @@ func TestPickReadPartition_DrainedPartitionsGetNoPolls(t *testing.T) {
 
 	// Partitions 2 and 3 are draining; 2 still has a small backlog, 3 is drained.
 	pc := PartitionCounts{
-		Read:         4,
-		Write:        2,
-		BacklogCap:   number.EncodeCompact8(32),
-		BacklogCount: []number.Compact8{0, 0, 1, 0},
+		Read:            4,
+		Write:           2,
+		BacklogCap:      number.EncodeCompact8(32),
+		BacklogCount:    []number.Compact8{0, 0, 1, 0},
+		DrainedEncoding: true,
 	}
 	for range 300 {
 		lb.PickReadPartition(tq, pc)
@@ -205,6 +206,15 @@ func TestPickReadPartition_DrainedPartitionsGetNoPolls(t *testing.T) {
 		lb.PickReadPartition(tq, pc)
 	}
 	require.Equal(t, []int{4, 4, 0, 0}, tqlb.pollerCounts)
+
+	// Without the drained encoding (older server), zero counts for draining partitions are
+	// ambiguous, so they keep getting polls.
+	pc.DrainedEncoding = false
+	clear(tqlb.pollerCounts)
+	for range 8 {
+		lb.PickReadPartition(tq, pc)
+	}
+	require.Equal(t, []int{2, 2, 2, 2}, tqlb.pollerCounts)
 }
 
 func TestTQLoadBalancerBacklogCapEnablesWeightedReads(t *testing.T) {

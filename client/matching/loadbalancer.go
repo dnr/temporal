@@ -210,8 +210,10 @@ func (lb *defaultLoadBalancer) PickReadPartition(
 		return tqlb.forceReadPartition(partitionCount, n)
 	}
 
+	// Only treat partitions as draining (no polls if their count is zero) if we know the
+	// server encodes their counts that way.
 	writeCount := partitionCount
-	if pc.Valid() {
+	if pc.Valid() && pc.DrainedEncoding {
 		writeCount = min(int(pc.Write), partitionCount)
 	}
 	return tqlb.pickReadPartition(partitionCount, writeCount, pc.BacklogCount, pc.BacklogCap)
@@ -242,7 +244,8 @@ func newTaskQueueLoadBalancer(tq *tqid.TaskQueue) *tqLoadBalancer {
 }
 
 // pickReadPartition picks a partition in [0, partitionCount) to poll. Partitions in
-// [writeCount, partitionCount) are draining: they only get polls if they have backlog.
+// [writeCount, partitionCount) are draining with the drained encoding: they only get polls if
+// they have backlog.
 func (b *tqLoadBalancer) pickReadPartition(
 	partitionCount int,
 	writeCount int,

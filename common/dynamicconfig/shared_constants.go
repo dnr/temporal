@@ -254,6 +254,10 @@ type PartitionScaleManagerSettings struct {
 	// only). If this is <= 0, or if the partition scaler returns 0 (disabled), shadow mode
 	// doesn't log anything or emit gauge metrics.
 	ShadowModeLogInterval time.Duration
+	// DisableDrainedEncoding stops the root partition from telling clients that zero backlog
+	// counts for draining partitions mean fully drained. Clients then keep polling draining
+	// partitions, as with older servers.
+	DisableDrainedEncoding bool
 }
 
 type SimplePartitionScalerSettings struct {

@@ -435,11 +435,12 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 		self = pm.selfBacklogForTrailer(scaleInfo)
 	}
 	err := matching.PartitionCounts{
-		Read:         scaleInfo.GetRead(),
-		Write:        scaleInfo.GetWrite(),
-		BacklogCap:   number.Compact8(scaleInfo.GetBacklogCap()),
-		BacklogCount: []byte(scaleInfo.GetBacklogCounts()),
-		BacklogStamp: scaleInfo.GetBacklogStamp(),
+		Read:            scaleInfo.GetRead(),
+		Write:           scaleInfo.GetWrite(),
+		BacklogCap:      number.Compact8(scaleInfo.GetBacklogCap()),
+		BacklogCount:    []byte(scaleInfo.GetBacklogCounts()),
+		BacklogStamp:    scaleInfo.GetBacklogStamp(),
+		DrainedEncoding: scaleInfo.GetDrainedEncoding(),
 	}.SetTrailer(ctx, self)
 	if err != nil {
 		// TODO(dp): this is very noisy in unit tests, figure out how to log it only in non-test

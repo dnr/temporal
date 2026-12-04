@@ -1335,9 +1335,17 @@ func (s *ScaleManagerSuite) TestNoDrainWithBacklog() {
 
 	s.fireBackgroundTimer()
 
+	// The first sweep computes all backlog counts, so it starts advertising the drained
+	// encoding, without other changes.
+	i1 := waitRecv(s, scaleInfos, "no drained encoding push")
+	s.True(i1.DrainedEncoding)
+	s.Equal(i0.Read, i1.Read)
+	s.Equal(i0.Write, i1.Write)
+	s.Equal(initial.BacklogCounts, i1.BacklogCounts)
+
 	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
 		30*time.Millisecond, time.Millisecond, "drain wrote despite backlog")
-	// No backlog cleared, so no further ephemeral push beyond the one at Start.
+	// No backlog cleared, so no further ephemeral push.
 	assertNoRecv(s, scaleInfos, 30*time.Millisecond, "unexpected ephemeral push without drain")
 }
 
@@ -1380,9 +1388,15 @@ func (s *ScaleManagerSuite) TestDrainSkippedDuringBufferTime() {
 
 	s.fireBackgroundTimer()
 
+	// The first sweep computes all backlog counts, so it starts advertising the drained
+	// encoding, without other changes.
+	i1 := waitRecv(s, scaleInfos, "no drained encoding push")
+	s.True(i1.DrainedEncoding)
+	s.Equal(i0.Write, i1.Write)
+
 	s.Require().Never(func() bool { return dbWrites.Load() > 0 },
 		30*time.Millisecond, time.Millisecond, "drain wrote inside DrainBufferTime")
-	// Drain skipped during buffer time, so no push beyond the one at Start.
+	// Drain skipped during buffer time, so no further push.
 	assertNoRecv(s, scaleInfos, 30*time.Millisecond, "unexpected ephemeral push during buffer time")
 }
 
@@ -1643,6 +1657,66 @@ func (s *ScaleManagerSuite) TestBacklogCountLengthChangeUpdates() {
 	w := waitRecv(s, writes, "backlog update never wrote")
 	s.Equal([]byte{0, 0, 0}, w.state.BacklogCounts)
 	s.Greater(w.state.BacklogStamp, int64(1000))
+}
+
+// TestScaleInfoDrainedEncoding verifies that the root advertises the drained encoding only
+// after computing all backlog counts itself, and patches counts for partitions that started
+// draining since then.
+func (s *ScaleManagerSuite) TestScaleInfoDrainedEncoding() {
+	state := &persistencespb.PartitionScaleState{
+		Target:        2,
+		MaxTarget:     4,
+		BacklogState:  bitSet(nil).set(0).set(1).set(2).set(3),
+		BacklogCounts: []byte{0, 0, 0, 5},
+	}
+	sm := &scaleManager{}
+	settings := s.settings
+
+	info := sm.scaleInfo(state, settings)
+	s.False(info.DrainedEncoding, "counts not computed by us yet")
+	s.Equal([]byte{0, 0, 0, 5}, info.BacklogCounts)
+
+	sm.encodedWrite = 2 // computed with the current write count
+	info = sm.scaleInfo(state, settings)
+	s.True(info.DrainedEncoding)
+	s.Equal([]byte{0, 0, 0, 5}, info.BacklogCounts)
+
+	sm.encodedWrite = 4 // computed when all four were writable
+	info = sm.scaleInfo(state, settings)
+	s.True(info.DrainedEncoding)
+	s.Equal([]byte{0, 0, 1, 5}, info.BacklogCounts, "newly draining partition may have backlog")
+	s.Equal([]byte{0, 0, 0, 5}, state.BacklogCounts, "state must not be modified")
+
+	settings.DisableDrainedEncoding = true
+	info = sm.scaleInfo(state, settings)
+	s.False(info.DrainedEncoding)
+	s.Equal([]byte{0, 0, 0, 5}, info.BacklogCounts)
+}
+
+// TestDescribeFailureDoesNotAdvertiseDrainedEncoding verifies that the root doesn't advertise
+// the drained encoding if it couldn't compute all counts itself.
+func (s *ScaleManagerSuite) TestDescribeFailureDoesNotAdvertiseDrainedEncoding() {
+	s.settings.BackgroundInterval = 50 * time.Millisecond
+
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NoChange: true}).AnyTimes()
+	s.matching.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).
+		Return(nil, errors.New("unavailable")).AnyTimes()
+	scaleInfos := make(chan *taskqueuespb.PartitionScaleInfo, 2)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { scaleInfos <- info }).AnyTimes()
+
+	s.startManager(2, &persistencespb.PartitionScaleState{
+		Target:        2,
+		MaxTarget:     2,
+		BacklogState:  bitSet(nil).set(0).set(1),
+		BacklogCounts: []byte{0, 0},
+	})
+	i0 := waitRecv(s, scaleInfos, "no start push")
+	s.False(i0.DrainedEncoding)
+
+	s.fireBackgroundTimer()
+	assertNoRecv(s, scaleInfos, 50*time.Millisecond, "unexpected push after failed describe")
 }
 
 // TestLoadedBacklogCountsGetFreshStamp verifies that a root partition publishes loaded backlog

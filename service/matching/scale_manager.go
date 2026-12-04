@@ -5,6 +5,7 @@ package matching
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -55,6 +56,10 @@ type scaleManager struct {
 	nextDecision     time.Time
 	nextShadowLog    time.Time
 	prevShadowTarget int32
+	// encodedWrite is the write count that this root used when it last computed backlog
+	// counts with the drained encoding (see encodeBacklogCount), or zero if it hasn't yet
+	// computed all of them (loaded counts may have been computed by older code).
+	encodedWrite int32
 
 	// store separately from scaleState to avoid data race
 	currentWrite atomic.Int32
@@ -334,11 +339,21 @@ func (sm *scaleManager) releaseManagedState(settings dynamicconfig.PartitionScal
 // This should only be called _after_ the state is persisted to the db.
 // Called from backgroundWork or LoadedMetadata only.
 func (sm *scaleManager) setState(newState *persistencespb.PartitionScaleState, settings dynamicconfig.PartitionScaleManagerSettings) {
-	prevInfo := scaleStateToInfo(sm.scaleState, settings)
+	sm.setStateAndEncodedWrite(newState, sm.encodedWrite, settings)
+}
+
+// setStateAndEncodedWrite is like setState but also updates encodedWrite.
+func (sm *scaleManager) setStateAndEncodedWrite(
+	newState *persistencespb.PartitionScaleState,
+	encodedWrite int32,
+	settings dynamicconfig.PartitionScaleManagerSettings,
+) {
+	prevInfo := sm.scaleInfo(sm.scaleState, settings)
 
 	sm.scaleState = newState
+	sm.encodedWrite = encodedWrite
 
-	newInfo := scaleStateToInfo(sm.scaleState, settings)
+	newInfo := sm.scaleInfo(sm.scaleState, settings)
 	sm.currentWrite.Store(newInfo.GetWrite())
 
 	// only push ephemeral data if _info_ changed, not on any state change
@@ -444,6 +459,7 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 		sm.timeSource.Since(time.Unix(0, scaleState.GetTargetVersion())) >= settings.DrainBufferTime
 	info := scaleStateToInfo(scaleState, settings)
 	var toClear []int32
+	describeFailed := false
 
 	for id := range read {
 		callCtx, cancel := context.WithTimeout(ctx, ioTimeout)
@@ -451,6 +467,7 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 		cancel()
 		if err != nil {
 			// CONSIDER(carlydf): Emit a metric when an unloaded partition in the draining range blocks scale-down.
+			describeFailed = true
 			continue
 		}
 
@@ -471,9 +488,22 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 		}
 	}
 
+	// If we computed all counts, they all use the drained encoding with the current write
+	// count. Otherwise, some may be from an earlier sweep with a higher write count (or
+	// loaded), which scaleInfo accounts for.
+	encodedWrite := info.Write
+	if describeFailed {
+		encodedWrite = 0
+		if sm.encodedWrite > 0 {
+			encodedWrite = max(sm.encodedWrite, info.Write)
+		}
+	}
+
 	// note this also catches changes in length (when read count changes)
 	backlogChanged := !bytes.Equal(newBacklog, prevBacklog)
 	if !backlogChanged && len(toClear) == 0 {
+		// this may still change info, if encodedWrite or settings changed
+		sm.setStateAndEncodedWrite(scaleState, encodedWrite, settings)
 		return
 	}
 
@@ -506,7 +536,32 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 			tag.Int32("read", bitSet(newState.BacklogState).len()))
 	}
 
-	sm.setState(newState, settings)
+	sm.setStateAndEncodedWrite(newState, encodedWrite, settings)
+}
+
+// scaleInfo returns the scale info to propagate to partitions (and clients) for scaleState.
+// It's scaleStateToInfo plus the drained encoding: if we've computed backlog counts with the
+// drained encoding, we tell clients so. Partitions that started draining since we computed
+// their counts had them computed as writable partitions, which may be zero with a small
+// backlog, so we make those non-zero until the next update.
+func (sm *scaleManager) scaleInfo(
+	scaleState *persistencespb.PartitionScaleState,
+	settings dynamicconfig.PartitionScaleManagerSettings,
+) *taskqueuespb.PartitionScaleInfo {
+	info := scaleStateToInfo(scaleState, settings)
+	if sm.encodedWrite == 0 || settings.DisableDrainedEncoding {
+		return info
+	}
+	info.DrainedEncoding = true
+	end := min(sm.encodedWrite, int32(len(info.BacklogCounts)))
+	if info.Write < end && slices.Contains(info.BacklogCounts[info.Write:end], 0) {
+		counts := slices.Clone(info.BacklogCounts)
+		for i := info.Write; i < end; i++ {
+			counts[i] = max(counts[i], 1)
+		}
+		info.BacklogCounts = counts
+	}
+	return info
 }
 
 // withFreshBacklogStamp returns scaleState with a new backlog stamp, if it has backlog counts.

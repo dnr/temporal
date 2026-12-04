@@ -195,6 +195,11 @@ message PartitionScaleInfo {
   // updates backlog_counts. Clients use it to merge backlog_counts with more recent
   // self-reported backlog counts from individual partitions.
   sfixed64 backlog_stamp = 5;
+  // If true, backlog_counts for draining partitions (id >= write) are zero only if the
+  // partition is fully drained (any remaining backlog is encoded as non-zero), so clients
+  // can stop polling draining partitions with zero counts. The root sets this only after it
+  // has computed all of backlog_counts this way itself.
+  bool drained_encoding = 7;
 
   // version identifies a specific version of the scale state, which changes when the target
   // number of partitions (i.e. the write count) changes. It may not change for other changes
@@ -218,6 +223,8 @@ message ClientPartitionCounts {
   // The responding partition's own backlog count. This is generally more recent than the
   // corresponding entry in backlog_count. Only sent in trailers (server -> client).
   PartitionSelfBacklog self_backlog = 6;
+  // See PartitionScaleInfo.drained_encoding. Also applies to self_backlog.
+  bool drained_encoding = 8;
 }
 
 // PartitionSelfBacklog is a partition's report of its own backlog count.

@@ -419,6 +419,26 @@ func TestPartitionCounts_MergeTrailer(t *testing.T) {
 		require.True(t, got.Equal(root(100, 10, 20, 30)))
 	})
 
+	t.Run("ambiguous zero self-report for draining partition is ignored", func(t *testing.T) {
+		draining := func(enc bool) PartitionCounts {
+			pc := root(100, 10, 20, 30)
+			pc.Write = 2
+			pc.DrainedEncoding = enc
+			return pc
+		}
+		// partition 2 is draining: zero is ambiguous without the drained encoding
+		got := PartitionCounts{}.mergeTrailer(draining(false), self(2, 0, 110))
+		require.Equal(t, []byte{10, 20, 30}, got.BacklogCount)
+		got = PartitionCounts{}.mergeTrailer(draining(true), self(2, 0, 110))
+		require.Equal(t, []byte{10, 20, 0}, got.BacklogCount)
+		require.True(t, got.DrainedEncoding)
+		// non-zero, or writable partitions, are fine either way
+		got = PartitionCounts{}.mergeTrailer(draining(false), self(2, 1, 110))
+		require.Equal(t, []byte{10, 20, 1}, got.BacklogCount)
+		got = PartitionCounts{}.mergeTrailer(draining(false), self(1, 0, 110))
+		require.Equal(t, []byte{10, 0, 30}, got.BacklogCount)
+	})
+
 	t.Run("does not mutate inputs", func(t *testing.T) {
 		tr := root(100, 10, 20, 30)
 		view := PartitionCounts{}.mergeTrailer(tr, self(0, 1, 250))

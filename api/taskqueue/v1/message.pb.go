@@ -966,6 +966,11 @@ type PartitionScaleInfo struct {
 	// updates backlog_counts. Clients use it to merge backlog_counts with more recent
 	// self-reported backlog counts from individual partitions.
 	BacklogStamp int64 `protobuf:"fixed64,5,opt,name=backlog_stamp,json=backlogStamp,proto3" json:"backlog_stamp,omitempty"`
+	// If true, backlog_counts for draining partitions (id >= write) are zero only if the
+	// partition is fully drained (any remaining backlog is encoded as non-zero), so clients
+	// can stop polling draining partitions with zero counts. The root sets this only after it
+	// has computed all of backlog_counts this way itself.
+	DrainedEncoding bool `protobuf:"varint,7,opt,name=drained_encoding,json=drainedEncoding,proto3" json:"drained_encoding,omitempty"`
 	// version identifies a specific version of the scale state, which changes when the target
 	// number of partitions (i.e. the write count) changes. It may not change for other changes
 	// to scale state/info. This is used by the scale manager to know that a partition is
@@ -1041,6 +1046,13 @@ func (x *PartitionScaleInfo) GetBacklogStamp() int64 {
 	return 0
 }
 
+func (x *PartitionScaleInfo) GetDrainedEncoding() bool {
+	if x != nil {
+		return x.DrainedEncoding
+	}
+	return false
+}
+
 func (x *PartitionScaleInfo) GetVersion() int64 {
 	if x != nil {
 		return x.Version
@@ -1062,9 +1074,11 @@ type ClientPartitionCounts struct {
 	BacklogStamp int64 `protobuf:"fixed64,5,opt,name=backlog_stamp,json=backlogStamp,proto3" json:"backlog_stamp,omitempty"`
 	// The responding partition's own backlog count. This is generally more recent than the
 	// corresponding entry in backlog_count. Only sent in trailers (server -> client).
-	SelfBacklog   *PartitionSelfBacklog `protobuf:"bytes,6,opt,name=self_backlog,json=selfBacklog,proto3" json:"self_backlog,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SelfBacklog *PartitionSelfBacklog `protobuf:"bytes,6,opt,name=self_backlog,json=selfBacklog,proto3" json:"self_backlog,omitempty"`
+	// See PartitionScaleInfo.drained_encoding. Also applies to self_backlog.
+	DrainedEncoding bool `protobuf:"varint,8,opt,name=drained_encoding,json=drainedEncoding,proto3" json:"drained_encoding,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ClientPartitionCounts) Reset() {
@@ -1137,6 +1151,13 @@ func (x *ClientPartitionCounts) GetSelfBacklog() *PartitionSelfBacklog {
 		return x.SelfBacklog
 	}
 	return nil
+}
+
+func (x *ClientPartitionCounts) GetDrainedEncoding() bool {
+	if x != nil {
+		return x.DrainedEncoding
+	}
+	return false
 }
 
 // PartitionSelfBacklog is a partition's report of its own backlog count.
@@ -1455,16 +1476,17 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x03(\v29.temporal.server.api.taskqueue.v1.EphemeralData.ByVersionR\aversion\"w\n" +
 	"\x16VersionedEphemeralData\x12C\n" +
 	"\x04data\x18\x01 \x01(\v2/.temporal.server.api.taskqueue.v1.EphemeralDataR\x04data\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion\"\xc5\x01\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\"\xf0\x01\n" +
 	"\x12PartitionScaleInfo\x12\x12\n" +
 	"\x04read\x18\x01 \x01(\x05R\x04read\x12\x14\n" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12%\n" +
 	"\x0ebacklog_counts\x18\x03 \x01(\fR\rbacklogCounts\x12\x1f\n" +
 	"\vbacklog_cap\x18\x04 \x01(\x05R\n" +
 	"backlogCap\x12#\n" +
-	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12\x18\n" +
+	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12)\n" +
+	"\x10drained_encoding\x18\a \x01(\bR\x0fdrainedEncoding\x12\x18\n" +
 	"\aversion\x18\n" +
-	" \x01(\x10R\aversion\"\x87\x02\n" +
+	" \x01(\x10R\aversion\"\xb2\x02\n" +
 	"\x15ClientPartitionCounts\x12\x12\n" +
 	"\x04read\x18\x01 \x01(\x05R\x04read\x12\x14\n" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12#\n" +
@@ -1472,7 +1494,8 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\vbacklog_cap\x18\x04 \x01(\x05R\n" +
 	"backlogCap\x12#\n" +
 	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12Y\n" +
-	"\fself_backlog\x18\x06 \x01(\v26.temporal.server.api.taskqueue.v1.PartitionSelfBacklogR\vselfBacklog\"\x7f\n" +
+	"\fself_backlog\x18\x06 \x01(\v26.temporal.server.api.taskqueue.v1.PartitionSelfBacklogR\vselfBacklog\x12)\n" +
+	"\x10drained_encoding\x18\b \x01(\bR\x0fdrainedEncoding\"\x7f\n" +
 	"\x14PartitionSelfBacklog\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12#\n" +
 	"\rbacklog_count\x18\x02 \x01(\x05R\fbacklogCount\x12\x1f\n" +

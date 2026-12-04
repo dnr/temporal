@@ -35,6 +35,9 @@ type PartitionCounts struct {
 	BacklogCap   number.Compact8
 	BacklogCount []number.Compact8
 	BacklogStamp int64
+	// DrainedEncoding means that zero backlog counts for draining partitions (id >= Write)
+	// mean that the partition is fully drained (see PartitionScaleInfo.drained_encoding).
+	DrainedEncoding bool
 }
 
 // SelfBacklog is a partition's report of its own backlog count, sent in trailers.
@@ -58,6 +61,7 @@ func (pc PartitionCounts) encode(includeBacklogInfo bool, self *SelfBacklog) (st
 		cpc.BacklogCap = int32(pc.BacklogCap)
 		cpc.BacklogCount = pc.BacklogCount
 		cpc.BacklogStamp = pc.BacklogStamp
+		cpc.DrainedEncoding = pc.DrainedEncoding
 		if self != nil {
 			cpc.SelfBacklog = &taskqueuespb.PartitionSelfBacklog{
 				PartitionId:  self.PartitionID,
@@ -96,13 +100,14 @@ func (pc PartitionCounts) Equal(other PartitionCounts) bool {
 		pc.Write == other.Write &&
 		pc.BacklogCap == other.BacklogCap &&
 		pc.BacklogStamp == other.BacklogStamp &&
+		pc.DrainedEncoding == other.DrainedEncoding &&
 		bytes.Equal(pc.BacklogCount, other.BacklogCount)
 }
 
 // mergeTrailer returns the result of merging counts received in a trailer (and optionally a
 // self-report from the responding partition) into the current view pc. It doesn't modify pc.
 //
-// Read, write, and cap always come from the trailer. For backlog counts, a newer root
+// Read, write, cap, and the drained encoding flag always come from the trailer. For backlog counts, a newer root
 // snapshot (identified by its stamp) replaces our whole view, including any self-reports
 // applied to it. A self-report replaces its own partition's entry if it was sampled after the
 // current snapshot. Root stamps and self-report sample times are both in unix nanos.
@@ -114,6 +119,10 @@ func (pc PartitionCounts) Equal(other PartitionCounts) bool {
 // RPC to that partition, which entries with non-zero weight will get. A zero-weight entry
 // (fully drained draining partition) can't go back to having backlog, since draining
 // partitions reject writes.
+//
+// A self-report of zero for a draining partition, from a partition that doesn't use the
+// drained encoding, is ambiguous (it may have a small backlog), so we ignore it. Otherwise it
+// could stay in our view after a later trailer turns on the drained encoding.
 //
 // If the trailer has no stamp (from an older server), its counts replace ours entirely.
 func (pc PartitionCounts) mergeTrailer(t PartitionCounts, self *SelfBacklog) PartitionCounts {
@@ -128,6 +137,9 @@ func (pc PartitionCounts) mergeTrailer(t PartitionCounts, self *SelfBacklog) Par
 
 	if self == nil || self.PartitionID < 0 || int(self.PartitionID) >= len(out.BacklogCount) ||
 		self.SampleTime <= out.BacklogStamp || out.BacklogCount[self.PartitionID] == self.BacklogCount {
+		return out
+	}
+	if !t.DrainedEncoding && self.PartitionID >= t.Write && self.BacklogCount == 0 {
 		return out
 	}
 	out.BacklogCount = slices.Clone(out.BacklogCount)
@@ -150,11 +162,12 @@ func parsePartitionCounts(hdr string) (PartitionCounts, *SelfBacklog, error) {
 		}
 	}
 	return PartitionCounts{
-		Read:         cpc.GetRead(),
-		Write:        cpc.GetWrite(),
-		BacklogCap:   number.Compact8(cpc.GetBacklogCap()),
-		BacklogCount: cpc.GetBacklogCount(),
-		BacklogStamp: cpc.GetBacklogStamp(),
+		Read:            cpc.GetRead(),
+		Write:           cpc.GetWrite(),
+		BacklogCap:      number.Compact8(cpc.GetBacklogCap()),
+		BacklogCount:    cpc.GetBacklogCount(),
+		BacklogStamp:    cpc.GetBacklogStamp(),
+		DrainedEncoding: cpc.GetDrainedEncoding(),
 	}, self, nil
 }
 
