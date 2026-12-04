@@ -612,5 +612,4 @@ func (c *taskQueueConfig) setDefaultPriority(task *internalTask) {
 	if task.effectivePriority == 0 {
 		task.effectivePriority = effectivePriorityFactor * c.DefaultPriorityKey
 	}
-	task.defaultPriorityKey = int8(c.DefaultPriorityKey)
 }

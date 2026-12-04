@@ -469,7 +469,8 @@ func (s *MatcherDataSuite) TestRateLimitedBacklog() {
 		go func() {
 			defer running.Add(-1)
 			for {
-				if pres := s.pollFakeTime(time.Second); pres.ctxErr != nil {
+				pres := s.pollFakeTime(time.Second)
+				if pres.ctxErr != nil {
 					return
 				}
 				pres.task.fcTx.Close()
@@ -512,7 +513,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimit() {
 		go func() {
 			defer running.Add(-1)
 			for {
-				if pres := s.pollFakeTime(time.Second); pres.ctxErr != nil {
+				pres := s.pollFakeTime(time.Second)
+				if pres.ctxErr != nil {
 					return
 				}
 				pres.task.fcTx.Close()

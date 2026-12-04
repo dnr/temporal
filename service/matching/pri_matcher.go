@@ -237,7 +237,6 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 		maybeValid := tm.validator.maybeValidate(task.event.AllocatedTaskInfo, tm.fwdr.partition.TaskType())
 		if !maybeValid {
 			// consider this task expired while processing.
-			task.fcTx.Rollback(tm.tqCtx)
 			task.finish(getDroppedTaskExpiryReason(task))
 
 			// Stay alive as long as we're invalidating tasks

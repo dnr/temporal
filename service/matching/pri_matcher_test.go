@@ -1443,41 +1443,41 @@ func (s *PriMatcherSuite) TestSingleSessionWaitingPollContext() {
 	}
 }
 
-func (s *PriMatcherSuite) TestValidatorBatchBypassesFlowControl() {
-	for _, tc := range []struct {
-		name  string
-		rate  float64
-		valid bool
-	}{
-		{name: "zero rate still validates", rate: 0},
-		{name: "validation does not consume tokens", rate: 1, valid: true},
-	} {
-		s.Run(tc.name, func() {
-			mockValidator := NewMocktaskValidator(gomock.NewController(s.T()))
-			mockValidator.EXPECT().maybeValidate(gomock.Any(), gomock.Any()).Return(tc.valid).Times(2)
-			tm := s.newTestMatcher(s.T().Context(), testMatcherOpts{
-				validator: mockValidator,
-				config:    func(cfg *taskQueueConfig) { cfg.ValidatorBatchSize = func() int { return 2 } },
-			})
-			defer tm.Stop()
-			tm.data.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(tc.rate, enumspb.RATE_LIMIT_SOURCE_API)
-			tm.data.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
-			done := make(chan taskResponse, 2)
-			for id := int64(1); id <= 2; id++ {
-				s.Require().NoError(tm.AddTask(s.newBacklogTask(id, done)))
-			}
-			tm.Start()
-			for range 2 {
-				res := await.Rcv(s.T(), done)
-				if tc.valid {
-					s.Require().ErrorIs(res.err(), errReprocessTask)
-				} else {
-					s.Equal(dropReasonInvalid, res.dropReason)
-				}
-			}
-			if tc.valid {
-				s.Equal(int32(1), tm.data.fcManager.grantEagerTokens(nil, 1))
-			}
-		})
+func (s *PriMatcherSuite) TestValidatorBatchRunsAtZeroRate() {
+	s.testValidatorBatchBypassesFlowControl(0, false)
+}
+
+func (s *PriMatcherSuite) TestValidatorBatchPreservesRateTokens() {
+	s.testValidatorBatchBypassesFlowControl(1, true)
+}
+
+func (s *PriMatcherSuite) testValidatorBatchBypassesFlowControl(rate float64, valid bool) {
+	s.T().Helper()
+	mockValidator := NewMocktaskValidator(gomock.NewController(s.T()))
+	mockValidator.EXPECT().maybeValidate(gomock.Any(), gomock.Any()).Return(valid).Times(2)
+	tm := s.newTestMatcher(s.T().Context(), testMatcherOpts{
+		validator: mockValidator,
+		config:    func(cfg *taskQueueConfig) { cfg.ValidatorBatchSize = func() int { return 2 } },
+	})
+	defer tm.Stop()
+	tm.data.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(rate, enumspb.RATE_LIMIT_SOURCE_API)
+	tm.data.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	done := make(chan taskResponse, 2)
+	for id := int64(1); id <= 2; id++ {
+		s.Require().NoError(tm.AddTask(s.newBacklogTask(id, done)))
+	}
+	tm.Start()
+
+	for range 2 {
+		res := await.Rcv(s.T(), done)
+		if valid {
+			s.Require().ErrorIs(res.err(), errReprocessTask)
+		} else {
+			s.Equal(dropReasonInvalid, res.dropReason)
+		}
+	}
+	if valid {
+		s.Equal(int32(1), tm.data.fcManager.grantEagerTokens(nil, 1))
 	}
 }

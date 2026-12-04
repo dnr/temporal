@@ -1,7 +1,6 @@
 package matching
 
 import (
-	"cmp"
 	"context"
 	"sync/atomic"
 	"time"
@@ -97,9 +96,6 @@ type (
 		// in between priority levels.
 		effectivePriority priorityKey
 		pollForwarderType pollForwarderType
-		// copy of default priority key from config, so that we can use it from PriorityAndAge
-		// (we can use int8 because we limit to maxPriorityLevels, so this packs better)
-		defaultPriorityKey int8
 	}
 
 	// taskResponse is used to report the result of either a match with a local poller,
@@ -293,7 +289,7 @@ func (task *internalTask) Limiters() []fc.Limiter {
 
 // PriorityAndAge implements fc.fcTask interface.
 func (task *internalTask) PriorityAndAge() (int32, time.Time) {
-	pri := cmp.Or(task.getPriority().GetPriorityKey(), int32(task.defaultPriorityKey))
+	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
 }
