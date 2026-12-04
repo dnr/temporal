@@ -57,7 +57,11 @@ func (pc PartitionCounts) encode(includeBacklogInfo bool, self *SelfBacklog) (st
 		Read:  pc.Read,
 		Write: pc.Write,
 	}
-	if includeBacklogInfo {
+	if !includeBacklogInfo {
+		// header (client -> server): tell the server that we don't poll drained partitions
+		// (see pickReadPartition).
+		cpc.AvoidsDrained = true
+	} else {
 		cpc.BacklogCap = int32(pc.BacklogCap)
 		cpc.BacklogCount = pc.BacklogCount
 		cpc.BacklogStamp = pc.BacklogStamp
@@ -178,6 +182,20 @@ func ParsePartitionCountsFromIncomingContext(ctx context.Context) (PartitionCoun
 	}
 	pc, _, err := parsePartitionCounts(vals[0])
 	return pc, err
+}
+
+// ClientAvoidsDrainedPartitions returns true if the client that sent the request in ctx avoids
+// polling partitions that are known to be fully drained.
+func ClientAvoidsDrainedPartitions(ctx context.Context) bool {
+	vals := metadata.ValueFromIncomingContext(ctx, partitionCountsHeaderName)
+	if len(vals) == 0 {
+		return false
+	}
+	var cpc taskqueuespb.ClientPartitionCounts
+	if err := proto.Unmarshal([]byte(vals[0]), &cpc); err != nil {
+		return false
+	}
+	return cpc.GetAvoidsDrained()
 }
 
 func appendEstimatedTasksAllPartitions(ctx context.Context, estimatedTasksAllPartitions int) context.Context {

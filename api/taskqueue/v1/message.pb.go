@@ -1077,8 +1077,12 @@ type ClientPartitionCounts struct {
 	SelfBacklog *PartitionSelfBacklog `protobuf:"bytes,6,opt,name=self_backlog,json=selfBacklog,proto3" json:"self_backlog,omitempty"`
 	// See PartitionScaleInfo.drained_encoding. Also applies to self_backlog.
 	DrainedEncoding bool `protobuf:"varint,8,opt,name=drained_encoding,json=drainedEncoding,proto3" json:"drained_encoding,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Set by clients in headers (client -> server) if they don't send polls to partitions known
+	// to be fully drained (per drained_encoding). Partitions may reject polls from these
+	// clients when fully drained, since the client will pick a different partition on retry.
+	AvoidsDrained bool `protobuf:"varint,9,opt,name=avoids_drained,json=avoidsDrained,proto3" json:"avoids_drained,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ClientPartitionCounts) Reset() {
@@ -1156,6 +1160,13 @@ func (x *ClientPartitionCounts) GetSelfBacklog() *PartitionSelfBacklog {
 func (x *ClientPartitionCounts) GetDrainedEncoding() bool {
 	if x != nil {
 		return x.DrainedEncoding
+	}
+	return false
+}
+
+func (x *ClientPartitionCounts) GetAvoidsDrained() bool {
+	if x != nil {
+		return x.AvoidsDrained
 	}
 	return false
 }
@@ -1486,7 +1497,7 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12)\n" +
 	"\x10drained_encoding\x18\a \x01(\bR\x0fdrainedEncoding\x12\x18\n" +
 	"\aversion\x18\n" +
-	" \x01(\x10R\aversion\"\xb2\x02\n" +
+	" \x01(\x10R\aversion\"\xd9\x02\n" +
 	"\x15ClientPartitionCounts\x12\x12\n" +
 	"\x04read\x18\x01 \x01(\x05R\x04read\x12\x14\n" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12#\n" +
@@ -1495,7 +1506,8 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"backlogCap\x12#\n" +
 	"\rbacklog_stamp\x18\x05 \x01(\x10R\fbacklogStamp\x12Y\n" +
 	"\fself_backlog\x18\x06 \x01(\v26.temporal.server.api.taskqueue.v1.PartitionSelfBacklogR\vselfBacklog\x12)\n" +
-	"\x10drained_encoding\x18\b \x01(\bR\x0fdrainedEncoding\"\x7f\n" +
+	"\x10drained_encoding\x18\b \x01(\bR\x0fdrainedEncoding\x12%\n" +
+	"\x0eavoids_drained\x18\t \x01(\bR\ravoidsDrained\"\x7f\n" +
 	"\x14PartitionSelfBacklog\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12#\n" +
 	"\rbacklog_count\x18\x02 \x01(\x05R\fbacklogCount\x12\x1f\n" +

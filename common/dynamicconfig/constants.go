@@ -1874,6 +1874,13 @@ default as namespace cardinality can be high and this requires a metrics collect
 the root partition's periodic summary of all partitions), when dynamic partition scaling is
 enabled. Clients use it to keep their view of backlog counts fresher for load balancing polls.`,
 	)
+	MatchingRejectDrainedPolls = NewTaskQueueBoolSetting(
+		"matching.rejectDrainedPolls",
+		true,
+		`Whether fully drained partitions (after dynamic partition scaling scales down) reject polls,
+and draining partitions limit how long polls wait, so that pollers move to other partitions. This
+only applies to polls from clients that avoid polling drained partitions.`,
+	)
 	MatchingPartitionScaleManager = NewTaskQueueTypedSetting(
 		"matching.partitionScaleManager",
 		PartitionScaleManagerSettings{

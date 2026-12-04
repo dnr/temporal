@@ -44,6 +44,8 @@ import (
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/matching/simplelimiter"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -689,7 +691,10 @@ func TestPollTask_DrainState(t *testing.T) {
 		defaultQueueFuture: f,
 		userDataManager:    udm,
 		throttledLogger:    log.NewNoopLogger(),
-		config:             &taskQueueConfig{PartitionSelfBacklog: func() bool { return true }},
+		config: &taskQueueConfig{
+			PartitionSelfBacklog: func() bool { return true },
+			RejectDrainedPolls:   func() bool { return true },
+		},
 	}
 	status.Store(&taskqueuespb.InternalTaskQueueStatus{BacklogDrained: true})
 
@@ -705,11 +710,11 @@ func TestPollTask_DrainState(t *testing.T) {
 	require.False(t, draining)
 
 	// draining and drained: polls are rejected
-	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123})
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123, DrainedEncoding: true})
 	draining, drained = pm.drainState()
 	require.True(t, draining)
 	require.True(t, drained)
-	_, _, err := pm.PollTask(context.Background(), &pollMetadata{})
+	_, _, err := pm.PollTask(avoidsDrainedContext(t), &pollMetadata{})
 	require.ErrorIs(t, err, errPartitionDrained)
 	var stale *serviceerrors.StalePartitionCounts
 	require.ErrorAs(t, err, &stale, "clients retry StalePartitionCounts on another partition")
@@ -720,6 +725,37 @@ func TestPollTask_DrainState(t *testing.T) {
 	draining, drained = pm.drainState()
 	require.True(t, draining)
 	require.False(t, drained)
+}
+
+func TestShouldRejectDrainedPolls(t *testing.T) {
+	udm := &mockUserDataManager{}
+	reject := true
+	pm := &taskQueuePartitionManagerImpl{
+		userDataManager: udm,
+		config:          &taskQueueConfig{RejectDrainedPolls: func() bool { return reject }},
+	}
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123, DrainedEncoding: true})
+	require.True(t, pm.shouldRejectDrainedPolls(avoidsDrainedContext(t)))
+
+	// clients that don't avoid drained partitions would just come back
+	require.False(t, pm.shouldRejectDrainedPolls(context.Background()))
+
+	// clients don't know we're drained without the drained encoding
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123})
+	require.False(t, pm.shouldRejectDrainedPolls(avoidsDrainedContext(t)))
+
+	// disabled by config
+	udm.SetPartitionScale(&taskqueuespb.PartitionScaleInfo{Read: 4, Write: 2, BacklogStamp: 123, DrainedEncoding: true})
+	reject = false
+	require.False(t, pm.shouldRejectDrainedPolls(avoidsDrainedContext(t)))
+}
+
+// avoidsDrainedContext returns an incoming context with a partition counts header from a
+// client that avoids polling drained partitions.
+func avoidsDrainedContext(t *testing.T) context.Context {
+	b, err := proto.Marshal(&taskqueuespb.ClientPartitionCounts{AvoidsDrained: true})
+	require.NoError(t, err)
+	return metadata.NewIncomingContext(context.Background(), metadata.Pairs("pcnt-bin", string(b)))
 }
 
 // activeInternalStatus filters out any draining backlog entries, leaving only

@@ -472,6 +472,16 @@ func (pm *taskQueuePartitionManagerImpl) selfBacklogForTrailer(scaleInfo *taskqu
 // drainState returns whether this partition is draining (its id is at or above the write
 // count, so it doesn't accept new tasks), and if so, whether it's fully drained. It uses the
 // same cached sample as selfBacklogForTrailer.
+// shouldRejectDrainedPolls returns true if we should reject polls when fully drained (and
+// limit their wait while draining). We only do that if the client avoids polling drained
+// partitions, and it knows that we're drained (the root uses the drained encoding), otherwise
+// rejected polls would keep coming back.
+func (pm *taskQueuePartitionManagerImpl) shouldRejectDrainedPolls(ctx context.Context) bool {
+	return pm.config.RejectDrainedPolls() &&
+		pm.userDataManager.PartitionScale().GetDrainedEncoding() &&
+		matching.ClientAvoidsDrainedPartitions(ctx)
+}
+
 func (pm *taskQueuePartitionManagerImpl) drainState() (draining, drained bool) {
 	sample := pm.backlogSample(pm.userDataManager.PartitionScale())
 	if sample == nil {
@@ -1017,7 +1027,10 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 	// elsewhere. Reject them (the trailer tells the client that this partition has no backlog,
 	// so it'll pick a different one), and don't let them wait long while draining, so they
 	// don't stay parked here after it's drained.
-	draining, drained := pm.drainState()
+	var draining, drained bool
+	if pm.shouldRejectDrainedPolls(ctx) {
+		draining, drained = pm.drainState()
+	}
 	if drained {
 		return nil, false, errPartitionDrained
 	} else if draining {

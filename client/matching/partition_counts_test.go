@@ -448,3 +448,18 @@ func TestPartitionCounts_MergeTrailer(t *testing.T) {
 		require.Equal(t, []byte{1, 20, 30}, view.BacklogCount)
 	})
 }
+
+func TestClientAvoidsDrainedPartitions(t *testing.T) {
+	t.Parallel()
+	toIncoming := func(ctx context.Context) context.Context {
+		md, _ := metadata.FromOutgoingContext(ctx)
+		return metadata.NewIncomingContext(context.Background(), md)
+	}
+	// sent with counts, and without (cache miss)
+	ctx := PartitionCounts{Read: 4, Write: 4}.appendToOutgoingContext(context.Background())
+	require.True(t, ClientAvoidsDrainedPartitions(toIncoming(ctx)))
+	ctx = PartitionCounts{}.appendToOutgoingContext(context.Background())
+	require.True(t, ClientAvoidsDrainedPartitions(toIncoming(ctx)))
+	// older clients
+	require.False(t, ClientAvoidsDrainedPartitions(context.Background()))
+}

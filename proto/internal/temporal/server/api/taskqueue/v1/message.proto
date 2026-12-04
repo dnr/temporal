@@ -225,6 +225,10 @@ message ClientPartitionCounts {
   PartitionSelfBacklog self_backlog = 6;
   // See PartitionScaleInfo.drained_encoding. Also applies to self_backlog.
   bool drained_encoding = 8;
+  // Set by clients in headers (client -> server) if they don't send polls to partitions known
+  // to be fully drained (per drained_encoding). Partitions may reject polls from these
+  // clients when fully drained, since the client will pick a different partition on retry.
+  bool avoids_drained = 9;
 }
 
 // PartitionSelfBacklog is a partition's report of its own backlog count.
