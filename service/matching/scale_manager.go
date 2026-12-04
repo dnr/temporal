@@ -118,7 +118,7 @@ func (sm *scaleManager) Start(scaleState *persistencespb.PartitionScaleState, sc
 	}
 	// backgroundWork can assume sm.scaleDB is set since we set it before starting it.
 	sm.scaleDB = scaleDB
-	sm.setState(scaleState, sm.settings())
+	sm.setState(sm.withFreshBacklogStamp(scaleState), sm.settings())
 	sm.background.Go(sm.backgroundWork)
 }
 
@@ -507,6 +507,21 @@ func (sm *scaleManager) updateBacklogAndDrainState(ctx context.Context) {
 	}
 
 	sm.setState(newState, settings)
+}
+
+// withFreshBacklogStamp returns scaleState with a new backlog stamp, if it has backlog counts.
+// Clients assume that a stamp identifies one backlog counts vector, but a loaded vector might
+// not be the latest one published under its stamp: backlog count changes aren't always
+// persisted, and a root partition running older code may have changed the counts while
+// preserving the stamp (as an unknown field). A fresh stamp makes clients take the loaded
+// counts.
+func (sm *scaleManager) withFreshBacklogStamp(scaleState *persistencespb.PartitionScaleState) *persistencespb.PartitionScaleState {
+	if len(scaleState.GetBacklogCounts()) == 0 {
+		return scaleState
+	}
+	newState := common.CloneProto(scaleState)
+	newState.BacklogStamp = sm.nextBacklogStamp(scaleState.GetBacklogStamp())
+	return newState
 }
 
 // nextBacklogStamp returns a new stamp for backlog counts. Stamps are wall-clock based so that

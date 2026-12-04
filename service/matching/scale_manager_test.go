@@ -372,10 +372,11 @@ func (s *ScaleManagerSuite) TestUserDataErrorPreservesBacklogState() {
 	}
 	s.userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
 	s.startManager(2, initial)
+	loaded := s.sm.scaleState
 
 	s.sm.updateBacklogAndDrainState(context.Background())
 
-	s.Same(initial, s.sm.scaleState)
+	s.Same(loaded, s.sm.scaleState)
 }
 
 func (s *ScaleManagerSuite) TestUnavailablePartitionPreservesBacklogAndDrainState() {
@@ -1642,6 +1643,46 @@ func (s *ScaleManagerSuite) TestBacklogCountLengthChangeUpdates() {
 	w := waitRecv(s, writes, "backlog update never wrote")
 	s.Equal([]byte{0, 0, 0}, w.state.BacklogCounts)
 	s.Greater(w.state.BacklogStamp, int64(1000))
+}
+
+// TestLoadedBacklogCountsGetFreshStamp verifies that a root partition publishes loaded backlog
+// counts under a new stamp, since the loaded counts may not be the latest ones published under
+// the loaded stamp.
+func (s *ScaleManagerSuite) TestLoadedBacklogCountsGetFreshStamp() {
+	var pushed *taskqueuespb.PartitionScaleInfo
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { pushed = info })
+
+	initial := &persistencespb.PartitionScaleState{
+		Target:        2,
+		MaxTarget:     2,
+		BacklogState:  bitSet(nil).set(0).set(1),
+		BacklogCounts: []byte{5, 6},
+		BacklogStamp:  1000,
+	}
+	s.startManager(2, initial)
+
+	s.Require().NotNil(pushed)
+	s.Equal([]byte{5, 6}, pushed.BacklogCounts)
+	s.Greater(pushed.BacklogStamp, int64(1000))
+	s.Equal(int64(1000), initial.BacklogStamp, "loaded state must not be modified")
+}
+
+// TestLoadedStateWithoutBacklogCountsHasNoStamp verifies that we don't make up a stamp when
+// there are no backlog counts.
+func (s *ScaleManagerSuite) TestLoadedStateWithoutBacklogCountsHasNoStamp() {
+	var pushed *taskqueuespb.PartitionScaleInfo
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { pushed = info })
+
+	s.startManager(2, &persistencespb.PartitionScaleState{
+		Target:       2,
+		MaxTarget:    2,
+		BacklogState: bitSet(nil).set(0).set(1),
+	})
+
+	s.Require().NotNil(pushed)
+	s.Zero(pushed.BacklogStamp)
 }
 
 // TestNoWriteWhenBacklogUnchanged verifies that when the sampled backlog counts

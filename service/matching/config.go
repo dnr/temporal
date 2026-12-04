@@ -149,6 +149,7 @@ type (
 		FairnessPassDither            dynamicconfig.BoolPropertyFnWithTaskQueueFilter
 		PartitionScaleAllowedDrift    dynamicconfig.TypedPropertyFnWithTaskQueueFilter[dynamicconfig.PartitionScaleAllowedDrift]
 		PartitionScaleManagerSettings dynamicconfig.TypedPropertyFnWithTaskQueueFilter[dynamicconfig.PartitionScaleManagerSettings]
+		PartitionSelfBacklog          dynamicconfig.BoolPropertyFnWithTaskQueueFilter
 
 		LogAllReqErrors dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	}
@@ -244,6 +245,7 @@ type (
 		FairnessPassDither            func() bool
 		PartitionScaleAllowedDrift    func() dynamicconfig.PartitionScaleAllowedDrift
 		PartitionScaleManagerSettings func() dynamicconfig.PartitionScaleManagerSettings
+		PartitionSelfBacklog          func() bool
 
 		loadCause loadCause
 	}
@@ -406,6 +408,7 @@ func NewConfig(
 		FairnessPassDither:            dynamicconfig.MatchingFairnessPassDither.Get(dc),
 		PartitionScaleAllowedDrift:    dynamicconfig.MatchingPartitionScaleAllowedDrift.Get(dc),
 		PartitionScaleManagerSettings: dynamicconfig.MatchingPartitionScaleManager.Get(dc),
+		PartitionSelfBacklog:          dynamicconfig.MatchingPartitionSelfBacklog.Get(dc),
 
 		LogAllReqErrors: dynamicconfig.LogAllReqErrors.Get(dc),
 
@@ -592,6 +595,9 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		},
 		PartitionScaleManagerSettings: func() dynamicconfig.PartitionScaleManagerSettings {
 			return config.PartitionScaleManagerSettings(ns.String(), taskQueueName, taskType)
+		},
+		PartitionSelfBacklog: func() bool {
+			return config.PartitionSelfBacklog(ns.String(), taskQueueName, taskType)
 		},
 		MaxVersionsInTaskQueue: func() int { return config.MaxVersionsInTaskQueue(ns.String()) },
 	}

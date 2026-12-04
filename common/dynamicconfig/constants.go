@@ -1867,6 +1867,13 @@ default as namespace cardinality can be high and this requires a metrics collect
 		},
 		`How far off client partition scale values have to be to reject RPCs.`,
 	)
+	MatchingPartitionSelfBacklog = NewTaskQueueBoolSetting(
+		"matching.partitionSelfBacklog",
+		true,
+		`Whether task queue partitions report their own backlog count to clients (in addition to
+the root partition's periodic summary of all partitions), when dynamic partition scaling is
+enabled. Clients use it to keep their view of backlog counts fresher for load balancing polls.`,
+	)
 	MatchingPartitionScaleManager = NewTaskQueueTypedSetting(
 		"matching.partitionScaleManager",
 		PartitionScaleManagerSettings{

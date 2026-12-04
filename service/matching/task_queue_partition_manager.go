@@ -428,13 +428,17 @@ func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.C
 	// note this sends the trailer even if there is no scale info (i.e. dynamic partition
 	// scaling is not enabled). that will instruct clients to fall back to dynamic config.
 	scaleInfo := pm.userDataManager.PartitionScale()
+	var self *matching.SelfBacklog
+	if pm.config.PartitionSelfBacklog() {
+		self = pm.selfBacklogForTrailer(scaleInfo)
+	}
 	err := matching.PartitionCounts{
 		Read:         scaleInfo.GetRead(),
 		Write:        scaleInfo.GetWrite(),
 		BacklogCap:   number.Compact8(scaleInfo.GetBacklogCap()),
 		BacklogCount: []byte(scaleInfo.GetBacklogCounts()),
 		BacklogStamp: scaleInfo.GetBacklogStamp(),
-	}.SetTrailer(ctx, pm.selfBacklogForTrailer(scaleInfo))
+	}.SetTrailer(ctx, self)
 	if err != nil {
 		// TODO(dp): this is very noisy in unit tests, figure out how to log it only in non-test
 		pm.throttledLogger.Debug("error setting partition count trailer", tag.Error(err))
