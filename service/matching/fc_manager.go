@@ -38,30 +38,26 @@ func newFCManager(
 }
 
 func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
-	nsID := namespace.ID(m.partition.NamespaceId())
-	tx := m.readiness.NewTx(nsID, task, cb)
+	tx := m.readiness.NewTx(namespace.ID(m.partition.NamespaceId()), task, cb)
 
 	var err error
 	if task.isForwarded() {
-		// The partition that forwarded this task already did Check (on the parentTaskForwarder
-		// match), so we shouldn't block it again here. If we record it as started, we still do
-		// Reserve and Commit, and pass hints back to the forwarding partition.
+		// The partition that forwarded this task already did Check, so we shouldn't Check
+		// again here. If we successfully match it, we Reserve and Commit here, and pass hints
+		// back to the forwarding partition.
 		err = tx.SkipCheck()
 	} else {
 		err = tx.Check()
 	}
 	if err != nil {
-		// tx is closed on error. Don't keep it on the task, which may stay in the matcher for a
-		// while, so that it and the limiter state it references can be garbage collected.
-		tx = nil
+		tx = nil // avoid holding reference to closed tx and limiter state
 	}
 	task.fcTx = tx // attach to task so we can use it in matching engine
 	return err
 }
 
 func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
-	nsID := namespace.ID(m.partition.NamespaceId())
-	m.readiness.CancelAllCallbacks(nsID, cb)
+	m.readiness.CancelAllCallbacks(namespace.ID(m.partition.NamespaceId()), cb)
 }
 
 func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int32) int32 {

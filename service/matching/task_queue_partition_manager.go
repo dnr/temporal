@@ -2626,7 +2626,6 @@ func (pm *taskQueuePartitionManagerImpl) getPerTypeUserData() (*persistencespb.T
 }
 
 func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.VersionedTaskQueueUserData) {
-	// Update rateLimits if any change is userData.
 	pm.rateLimitManager.UserDataChanged()
 	pm.notifyQueuesOfConfigChange()
 }

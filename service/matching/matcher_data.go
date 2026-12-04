@@ -521,12 +521,15 @@ func (d *matcherData) findMatch(allowForwarding bool) (
 			return true
 		}
 
-		// we have a possible match, check limiters:
-		if task.isPollForwarder() || poller.taskForwarderType == validatorTaskForwarder || poller.taskForwarderType == sessionWorkerQueueDrainTaskForwarder {
+		// We have a possible match, check limiters. Note that fcManager.TaskReady sets
+		// task.fcTx, so if we don't call it, we just ensure task.fcTx is nil.
+		if task.isPollForwarder() ||
+			poller.taskForwarderType == validatorTaskForwarder ||
+			poller.taskForwarderType == sessionWorkerQueueDrainTaskForwarder {
 			// Poll forwarders aren't real tasks: flow control applies to whatever task the
-			// forwarded poll matches on the other partition. The validator and drainer don't dispatch
-			// the task. Note that parentTaskForwarder is not exempt: forwarded tasks are
-			// checked here, on the partition that forwards them.
+			// forwarded poll matches on the other partition. The validator and drainer don't
+			// dispatch the task. Note that parentTaskForwarder is not exempt: forwarded tasks
+			// are checked here, on the partition that forwards them.
 			task.fcTx = nil
 		} else if blockErr := d.fcManager.TaskReady(task, d); blockErr != nil {
 			// set blockedBy to first blocked reason
