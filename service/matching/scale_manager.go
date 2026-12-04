@@ -231,9 +231,18 @@ func (sm *scaleManager) callScaler() {
 		newState = &persistencespb.PartitionScaleState{}
 	}
 	prevTarget := newState.Target
+	// The poll explore percent only affects clients, so changing only that doesn't need a new
+	// target version (which would restart the drain buffer time).
+	onlyExploreChanged := sm.scaleState != nil &&
+		target != 0 &&
+		target == sm.scaleState.GetTarget() &&
+		backlogCapC8 == number.Compact8(sm.scaleState.GetBacklogCap()) &&
+		!disabledStateNeedsCleanup
 	newState.Target = target
 	newState.MaxTarget = max(newState.MaxTarget, target)
-	newState.TargetVersion = sm.timeSource.Now().UnixNano()
+	if !onlyExploreChanged {
+		newState.TargetVersion = sm.timeSource.Now().UnixNano()
+	}
 	newState.BacklogCap = int32(backlogCapC8)
 	newState.PollExplorePercent = pollExplorePercent
 	newState.PrivateScalerState = decision.PrivateState

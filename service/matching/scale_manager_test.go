@@ -1842,6 +1842,7 @@ func (s *ScaleManagerSuite) TestPollExplorePercentChangePersists() {
 	s.startManager(4, &persistencespb.PartitionScaleState{
 		Target:             3,
 		MaxTarget:          3,
+		TargetVersion:      1234,
 		BacklogCap:         int32(number.EncodeCompact8(1000)),
 		PollExplorePercent: 10,
 	})
@@ -1849,6 +1850,7 @@ func (s *ScaleManagerSuite) TestPollExplorePercentChangePersists() {
 	s.sm.AddedTasks(3)
 	state := waitRecv(s, dbWrites, "explore-only change never persisted")
 	s.Equal(int32(15), state.PollExplorePercent)
+	s.Equal(int64(1234), state.TargetVersion, "explore-only change must not restart drain buffer")
 
 	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
 		require.Equal(t, int32(15), latestScaleInfo.Load().GetPollExplorePercent())
