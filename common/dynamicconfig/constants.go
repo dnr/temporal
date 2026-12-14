@@ -10,8 +10,10 @@ import (
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -234,7 +236,15 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
 		"history.workflowHeartbeatNotificationRolloutPercent",
 		0,
-		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.`,
+		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.
+Keep at zero until all Matching hosts support matching.latencySensitiveMinDispatchTimeout. Disable before rolling Matching back to a version without that support.`,
+	)
+	WorkflowHeartbeatNotificationDispatchTimeout = NewNamespaceDurationSetting(
+		"history.workflowHeartbeatNotificationDispatchTimeout",
+		600*time.Millisecond,
+		`WorkflowHeartbeatNotificationDispatchTimeout limits how long History waits for Matching to dispatch a Workflow Task heartbeat notification and receive a worker response.
+If any Matching host still uses component.nexusoperations.limit.dispatch.task.timeout.min for worker commands,
+this timeout must exceed that buffer by enough time for dispatch and response delivery.`,
 	)
 	WorkerCommandsDispatchTimeout = NewGlobalDurationSetting(
 		"system.workerCommandsDispatchTimeout",
@@ -745,7 +755,7 @@ ScheduleInvariantsScannerParams comments for details.`,
 	FrontendDisabledScheduleValidations = NewNamespaceTypedSetting(
 		"frontend.disabledScheduleValidations",
 		[]string(nil),
-		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions.`,
+		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions, scheduler-exclude-calendar. Disabling scheduler-exclude-calendar re-exposes frontend compile of unbounded exclude ranges.`,
 	)
 	FrontendHTTPAllowedHosts = NewGlobalTypedSettingWithConverter(
 		"frontend.httpAllowedHosts",
@@ -992,6 +1002,16 @@ See PeerHealthCheckSettings comments for details.`,
 		false,
 		`SendRawWorkflowHistory is whether to enable raw history retrieving`,
 	)
+	EnableElasticsearchNamespaceSearchAttributeAliases = NewGlobalBoolSetting(
+		"frontend.enableElasticsearchNamespaceSearchAttributeAliases",
+		false,
+		`EnableElasticsearchNamespaceSearchAttributeAliases makes AddSearchAttributes register custom search
+attributes of an Elasticsearch visibility store as namespace aliases of pre-allocated fields (eg: Keyword01),
+like SQL visibility stores, instead of adding them to the index mapping and cluster metadata. Namespace aliases
+are replicated, so only enable it once every cluster sharing global namespaces with this one runs a version that
+supports namespace aliases, and its history service has added the pre-allocated fields to the Elasticsearch index
+mapping at startup.`,
+	)
 	SearchAttributesNumberOfKeysLimit = NewNamespaceIntSetting(
 		"frontend.searchAttributesNumberOfKeysLimit",
 		100,
@@ -1038,13 +1058,19 @@ the Authorizer component. If false, a generic PermissionDenied error without det
 		true,
 		`EnablePrincipalHeader controls whether the authorization interceptor sets the authenticated principal
 identity as gRPC headers, which are propagated to internal services. Disabling it also disables
-EnablePrincipalPropagation.`,
+EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 	)
 	EnablePrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history, i.e. written to the history events created by the caller. Requires EnablePrincipalHeader.`,
+workflow history. Requires EnablePrincipalHeader.`,
+	)
+	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
+		"frontend.enableStandaloneActivityPrincipalPropagation",
+		true,
+		`EnableStandaloneActivityPrincipalPropagation controls whether the authenticated principal identity is recorded
+in standalone activity execution state. Requires EnablePrincipalHeader.`,
 	)
 	KeepAliveMinTime = NewGlobalDurationSetting(
 		"frontend.keepAliveMinTime",
@@ -1097,6 +1123,14 @@ of Timeout and if no activity is seen even after that the connection is closed.`
 		"frontend.enableSchedules",
 		true,
 		`FrontendEnableSchedules enables schedule-related RPCs in the frontend`,
+	)
+	FrontendStripV2ScheduleInfoMemo = NewNamespaceBoolSetting(
+		"frontend.stripV2ScheduleInfoMemo",
+		true,
+		`FrontendStripV2ScheduleInfoMemo removes the V1-internal ScheduleInfo memo key from V2 (CHASM) schedule
+entries in ListSchedules. V2 schedules migrated from V1 before the migration-side fix persisted that key in
+their user memo. Kill switch only: disabling it re-exposes the key for those schedules, but also stops hiding a
+user memo key literally named ScheduleInfo on V2 schedules from ListSchedules.`,
 	)
 	// [cleanup-wv-pre-release]
 	EnableDeployments = NewNamespaceBoolSetting(
@@ -1276,6 +1310,11 @@ Links embedded in completion callbacks are not included; they count toward callb
 		false,
 		`FrontendEnableBatchOperationsForStandaloneActivities controls whether the frontend accepts the batch cancel, terminate, and delete standalone activity operation fields`,
 	)
+	FrontendEnableBatchOperationsForStandaloneNexusOperations = NewNamespaceBoolSetting(
+		"frontend.enableBatchOperationsForStandaloneNexusOperations",
+		false,
+		`FrontendEnableBatchOperationsForStandaloneNexusOperations controls whether the frontend accepts the batch cancel, terminate, and delete standalone Nexus operation fields`,
+	)
 
 	FrontendEnableUpdateWorkflowExecution = NewNamespaceBoolSetting(
 		"frontend.enableUpdateWorkflowExecution",
@@ -1399,7 +1438,7 @@ Default is 0, means, namespace will be deleted immediately.`,
 	MatchingNamespaceRPS = NewNamespaceIntSetting(
 		"matching.namespaceRPS",
 		0,
-		`MatchingNamespaceRPS is namespace rate limit per second for each matching host. 
+		`MatchingNamespaceRPS is namespace rate limit per second for each matching host.
 If value less or equal to 0, will fall back to MatchingRPS`,
 	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
@@ -1656,6 +1695,12 @@ duration since last poll exceeds this threshold.`,
 		true,
 		`When enabled, TaskDispatchLatencyPerTaskQueue is emitted when responding to poll requests (with extra tags
 like partition and worker-version) instead of being emitted at the matcher level.`,
+	)
+	MatchingLatencySensitiveMinDispatchTimeout = NewNamespaceDurationSetting(
+		"matching.latencySensitiveMinDispatchTimeout",
+		100*time.Millisecond,
+		`MatchingLatencySensitiveMinDispatchTimeout is the time Matching reserves before the request deadline to return a timeout.
+For worker commands, including Workflow Task heartbeat notifications, it replaces component.nexusoperations.limit.dispatch.task.timeout.min.`,
 	)
 	MatchingListNexusEndpointsLongPollTimeout = NewGlobalDurationSetting(
 		"matching.listNexusEndpointsLongPollTimeout",
@@ -1993,7 +2038,7 @@ replaces a page token's branch token when it identifies the current branch but h
 	HistoryNamespaceRPS = NewNamespaceIntSetting(
 		"history.namespaceRPS",
 		0,
-		`HistoryNamespaceRPS is namespace rate limit per second for each history host. 
+		`HistoryNamespaceRPS is namespace rate limit per second for each history host.
 If value less or equal to 0, will fall back to HistoryRPS`,
 	)
 	HistoryPersistenceMaxQPS = NewGlobalIntSetting(
@@ -2316,6 +2361,25 @@ NOTE: The outbound queue has a separate configuration: outboundQueueMaxPredicate
 		`Max number of pending task keys for which a multi-cursor slice shrinks its predicate back to exactly those
 keys.`,
 	)
+	QueueRangeCompleteBatchSize = NewGlobalIntSetting(
+		"history.queueRangeCompleteBatchSize",
+		0,
+		`Max number of completed tasks one statement deletes when a history queue cleans up its completed range.
+Only SQL persistence honors it. Each batch commits on its own, so a large range makes progress even when the whole
+cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 deletes the whole range in one statement.`,
+	)
+	QueueRangeCompleteTimeout = NewGlobalDurationSetting(
+		"history.queueRangeCompleteTimeout",
+		5*time.Second,
+		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
+A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
+	QueueRangeCompleteBelowPersistedState = NewGlobalBoolSetting(
+		"history.queueRangeCompleteBelowPersistedState",
+		false,
+		`Makes scheduled queues (timer and archival) delete completed tasks only below the queue state saved in the shard record,
+so a shard's previous owner cannot delete tasks written by its new owner. Work in progress.`,
+	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
 		false,
@@ -2499,6 +2563,12 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 		"history.memoryTimerProcessorSchedulerWorkerCount",
 		64,
 		`MemoryTimerProcessorSchedulerWorkerCount is the number of workers in the task scheduler for in memory timer processor.`,
+	)
+	MemoryTimerProcessorChasmTimerSchedulerWorkerCount = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmTimerSchedulerWorkerCount",
+		64,
+		`MemoryTimerProcessorChasmTimerSchedulerWorkerCount is the number of workers that run CHASM memory timer tasks in
+the in memory timer processor.`,
 	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(
@@ -3248,11 +3318,11 @@ a low priority workflow lock before subsequent stream sender conversion attempts
 		`HistoryTaskDLQInternalErrors causes history task processing to send tasks failing with serviceerror.Internal to
 the dlq (or will drop them if not enabled)`,
 	)
-	HistoryTaskDLQErrorPattern = NewGlobalStringSetting(
-		"history.TaskDLQErrorPattern",
-		"",
-		`HistoryTaskDLQErrorPattern specifies a regular expression. If a task processing error matches with this regex,
-that task will be sent to DLQ.`,
+	HistoryTaskDLQErrorRules = NewGlobalTypedSettingWithConverter(
+		"history.TaskDLQErrorRules",
+		ConvertTaskDLQErrorRules,
+		nil,
+		`HistoryTaskDLQErrorRules is a list of rules. A task whose processing error matches any rule is sent to DLQ.`,
 	)
 
 	MaxLocalParentWorkflowVerificationDuration = NewGlobalDurationSetting(
@@ -3489,7 +3559,7 @@ also accepted and applies to all appends. An invalid value disables the rate lim
 		true,
 		`If true, the run created by ResetWorkflowExecution is tagged with the reset request's ID, so a retry
 with the same request ID returns the existing reset run instead of creating another one. If false, the
-reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old 
+reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old
 behavior, and will be removed in the future.`,
 	)
 	EnableSignalWithStartRequestIDDeduplication = NewNamespaceBoolSetting(
@@ -3629,14 +3699,14 @@ e.g. "callback.invoke".`,
 
 	EnableCHASMSchedulerCreation = NewNamespaceBoolSetting(
 		"history.enableCHASMSchedulerCreation",
-		false,
+		true,
 		`EnableCHASMSchedulerCreation controls whether new schedules are created using the CHASM (V2) implementation
 instead of the existing (V1) implementation.`,
 	)
 
 	CHASMSchedulerCreationRolloutPercent = NewNamespaceIntSetting(
 		"history.chasmSchedulerCreationRolloutPercent",
-		0,
+		100,
 		`CHASMSchedulerCreationRolloutPercent is the per-namespace percentage of new schedules that will be
 created on the CHASM (V2) implementation. This setting is only consulted when EnableCHASMSchedulerCreation is true and
 is re-evaluated on every CreateSchedule RPC.`,
@@ -3932,7 +4002,7 @@ When enabled, the scavenger will delete completed workflow execution data that a
 		"worker.adminBatcherGlobalRPS",
 		0,
 		`AdminBatcherGlobalRPS controls the rps of all admin batch operations across all worker hosts.
-The configured value will be divided by the number of worker hosts to get the per host rps limit. 
+The configured value will be divided by the number of worker hosts to get the per host rps limit.
 0 means no global limit and each host will use AdminBatcherHostRPS.`,
 	)
 	WorkerParentCloseMaxConcurrentActivityExecutionSize = NewGlobalIntSetting(
@@ -4147,5 +4217,22 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		"system.timeSkippingMaxAccumulatedDuration",
 		10*365*24*time.Hour,
 		"TimeSkippingMaxAccumulatedDuration caps the total time skipped by an execution.",
+	)
+
+	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
+		"testing.failpointRules",
+		func(value any) (failpoint.RuleSetSpec, error) {
+			spec, err := failpoint.DecodeRules(value)
+			if err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			return spec, nil
+		},
+		failpoint.RuleSetSpec{},
+		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
+A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

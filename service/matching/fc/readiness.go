@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
@@ -70,7 +71,6 @@ type (
 		// with lock held, and syncLocked must not hold on to it.
 		syncScratch readinessSyncUpdate
 
-		// TODO(fc): clean up caches of idle/stale state
 		// TODO(fc): gauges for size of cache
 		// TODO(fc): limit active waiters, add suspended state, etc.
 	}
@@ -91,7 +91,7 @@ type (
 		pins   int32
 		// Namespace IDs are UUIDs; keep their boundary so RPCs can share the map key storage.
 		namespaceLen uint16
-		concurrency  bool
+		limiterType  uint16 // enumsspb.LimiterType
 	}
 
 	limiterState interface {
@@ -247,9 +247,15 @@ func (rs *readinessShard) addEdgeLocked(limiter limiterState, cb ReadinessCallba
 	if cb == nil {
 		return
 	}
-	// fwd is sorted by pri, so if cb is already present with a different pri, we have to
-	// remove the old entry first or we'll leave a stale one behind.
-	rs.removeEdgeLocked(limiter, cb)
+	rEnts := rs.rev[cb]
+	if i, found := slices.BinarySearchFunc(rEnts, revMapEntry{limiter: limiter}, revMapEntryCmp); found {
+		if rEnts[i].pri <= pri {
+			return
+		}
+		// fwd is sorted by pri, so if cb is already present with a different pri, we have to
+		// remove the old entry first or we'll leave a stale one behind.
+		rs.removeEdgeLocked(limiter, cb)
+	}
 
 	newFEnt := fwdMapEntry{pri: pri, cb: cb}
 	fEnts := rs.fwd[limiter]
@@ -260,7 +266,7 @@ func (rs *readinessShard) addEdgeLocked(limiter limiterState, cb ReadinessCallba
 	}
 
 	newREnt := revMapEntry{limiter: limiter, pri: pri}
-	rEnts := rs.rev[cb]
+	rEnts = rs.rev[cb]
 	if i, found := slices.BinarySearchFunc(rEnts, newREnt, revMapEntryCmp); found {
 		rEnts[i] = newREnt
 	} else {
@@ -403,16 +409,23 @@ func (b *limiterStateBase) limiterKey() string {
 }
 
 func (b *limiterStateBase) limiterLocked() limiterState {
-	if b.concurrency {
+	switch enumsspb.LimiterType(b.limiterType) {
+	case enumsspb.LIMITER_TYPE_CONCURRENCY:
 		return b.rs.concurrencyLimiters[b.mapKey]
+	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
+		return b.rs.localLimiters[b.mapKey]
+	default:
+		return nil
 	}
-	return b.rs.localLimiters[b.mapKey]
 }
 
 func (b *limiterStateBase) deleteLocked() {
-	if b.concurrency {
+	switch enumsspb.LimiterType(b.limiterType) {
+	case enumsspb.LIMITER_TYPE_CONCURRENCY:
 		delete(b.rs.concurrencyLimiters, b.mapKey)
-	} else {
+	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
 		delete(b.rs.localLimiters, b.mapKey)
+	default:
+		// Unknown limiter types have no cache entry.
 	}
 }

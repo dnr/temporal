@@ -33,7 +33,7 @@ type concurrencyState struct {
 	// returning a token if tokens has been superseded since check.
 	tokensSeq int64
 	// invariant: {len(waiters) > 0} == {Wait goroutine is running} == {goroCancel != nil}
-	// (for now, until we add eviction)
+	// (for now, until we add suspension)
 	goroCancel         context.CancelFunc
 	waiterWakePriority wakePriority // wake priority in use by current call
 	// The slots hint is the latest limiter state reported by the concurrency service, either
@@ -63,7 +63,7 @@ func (rs *readinessShard) getConcurrencyLimiter(nsID namespace.ID, key string) *
 		return cs
 	}
 	cs := &concurrencyState{
-		limiterStateBase: limiterStateBase{rs: rs, pins: 1, mapKey: mapkey, namespaceLen: uint16(len(nsID)), concurrency: true},
+		limiterStateBase: limiterStateBase{rs: rs, pins: 1, mapKey: mapkey, namespaceLen: uint16(len(nsID)), limiterType: uint16(enumsspb.LIMITER_TYPE_CONCURRENCY)},
 		// optimistically assume unknown limiter has one slot, so we call Reserve first.
 		// we'll get the real number of slots as a hint.
 		tokens:   1,
@@ -123,6 +123,9 @@ func (cs *concurrencyState) reserve(
 	if err != nil {
 		return err
 	}
+	if len(res.GetReserveSuccess()) != 1 {
+		return serviceerror.NewInternal("invalid concurrency batch response")
+	}
 	if !res.ReserveSuccess[0] {
 		return serviceerrors.NewFlowControlBlocked()
 	}
@@ -137,6 +140,9 @@ func (cs *concurrencyState) commit(ctx context.Context, slotID string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if len(res.GetCommitSuccess()) != 1 {
+		return serviceerror.NewInternal("invalid concurrency batch response")
 	}
 	if !res.CommitSuccess[0] {
 		return errCommitFailure

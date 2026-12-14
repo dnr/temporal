@@ -71,12 +71,16 @@ func (rs *readinessShard) cleanup(budget int, params gcParameters) int {
 
 	scanned := min(budget, rs.gcList.len)
 	for range scanned {
-		limiter := rs.gcList.head
-		rs.gcList.remove(limiter)
-		if limiter.limiterLocked().droppableLocked(params) {
-			limiter.deleteLocked()
+		candidate := rs.gcList.head
+		rs.gcList.remove(candidate)
+		limiter := candidate.limiterLocked()
+		if limiter == nil {
+			continue
+		}
+		if limiter.droppableLocked(params) {
+			candidate.deleteLocked()
 		} else {
-			rs.gcList.pushBack(limiter)
+			rs.gcList.pushBack(candidate)
 		}
 	}
 	return scanned

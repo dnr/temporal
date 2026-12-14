@@ -24,44 +24,41 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestPollForwardersBypassFlowControl(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		kind pollForwarderType
-	}{
-		{name: "parent", kind: parentPollForwarder},
-		{name: "priority backlog", kind: priorityBacklogPollForwarder},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dc := dynamicconfig.NewNoopCollection()
-			taskQueue := tqid.UnsafeTaskQueueFamily("ns", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
-			cfg := newTaskQueueConfig(taskQueue, NewConfig(dc), "namespace")
-			ts := clock.NewEventTimeSource().Update(time.Now())
-			readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc))
-			t.Cleanup(readiness.Stop)
-			userData := &mockUserDataManager{}
-			rateLimit := newRateLimitManager(userData, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
-			rateLimit.Start()
-			t.Cleanup(rateLimit.Stop)
-			rateLimit.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
-			rateLimit.UpdateSimpleRateLimitWithBurstForTesting(0)
-			rateLimit.SetFairnessKeyRateLimitDefaultForTesting(0)
-			manager := newFCManager(taskQueue.RootPartition(), userData, rateLimit, readiness)
-			data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
-			t.Cleanup(data.Stop)
-			task := newPollForwarderTask(pollForwarderPriority, tc.kind)
-			task.limiters = []fc.Limiter{{
-				Key: "existing", Type: enumsspb.LIMITER_TYPE_CONCURRENCY, Source: fc.LimiterSourceConfig,
-			}}
-			require.NoError(t, data.EnqueueTaskNoWait(task))
-			require.Nil(t, task.limiters)
-			poller := &waitingPoller{startTime: ts.Now(), forwardCtx: context.Background()}
-			require.Nil(t, data.MatchPollerImmediately(poller))
-			require.NotNil(t, task.matchResult)
-			require.Same(t, poller, task.matchResult.poller)
-			require.Nil(t, task.fcTx)
-		})
-	}
+func TestParentPollForwarderBypassesFlowControl(t *testing.T) {
+	t.Parallel()
+	testPollForwarderBypassesFlowControl(t, parentPollForwarder)
+}
+
+func TestPriorityBacklogPollForwarderBypassesFlowControl(t *testing.T) {
+	t.Parallel()
+	testPollForwarderBypassesFlowControl(t, priorityBacklogPollForwarder)
+}
+
+func testPollForwarderBypassesFlowControl(t *testing.T, kind pollForwarderType) {
+	t.Helper()
+	dc := dynamicconfig.NewNoopCollection()
+	taskQueue := tqid.UnsafeTaskQueueFamily("ns", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	cfg := newTaskQueueConfig(taskQueue, NewConfig(dc), "namespace")
+	ts := clock.NewEventTimeSource()
+	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc))
+	t.Cleanup(readiness.Stop)
+
+	// Pause local dispatch.
+	rateLimit := &rateLimitManager{wholeQueueLimit: new(simplelimiter.MakeParams(0, 0))}
+	manager := newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness)
+	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
+	t.Cleanup(data.Stop)
+
+	task := newPollForwarderTask(pollForwarderPriority, kind)
+	require.NoError(t, data.EnqueueTaskNoWait(task))
+	require.Empty(t, task.Limiters())
+
+	// The forwarder takes the poll without a local token.
+	poller := &waitingPoller{startTime: ts.Now(), forwardCtx: t.Context()}
+	require.Nil(t, data.MatchPollerImmediately(poller))
+	require.NotNil(t, task.matchResult)
+	require.Same(t, poller, task.matchResult.poller)
+	require.Nil(t, task.fcTx)
 }
 
 type trailerCapturingStream struct {
@@ -186,58 +183,32 @@ func newGrantTestFCManager(t *testing.T, rateLimit *rateLimitManager, timeSource
 	return newFCManager(partition, &mockUserDataManager{}, rateLimit, readiness)
 }
 
-type eagerTestCallback struct{}
-
-func (*eagerTestCallback) OnReady() {}
-
-func TestEagerDispatchSharesRateTokens(t *testing.T) {
+func TestEagerDispatchConsumesRateTokenForRegularDispatch(t *testing.T) {
 	t.Parallel()
-	for _, eagerFirst := range []bool{false, true} {
-		name := "regular first"
-		if eagerFirst {
-			name = "eager first"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			rateLimit := &rateLimitManager{
-				wholeQueueLimit: new(simplelimiter.MakeParams(1, 0)),
-			}
-			manager := newGrantTestFCManager(t, rateLimit, clock.NewEventTimeSource().Update(time.Now()))
-			task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
-			var err error
-			task.limiters, err = manager.UpdateLimitersFromConfig(nil, task)
-			require.NoError(t, err)
-			cb := &eagerTestCallback{}
-			t.Cleanup(func() { manager.CancelAllCallbacks(cb) })
-			if eagerFirst {
-				require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1))
-				require.ErrorIs(t, manager.TaskReady(task, cb), fc.ErrLocalLimiterBlocked)
-			} else {
-				require.NoError(t, manager.TaskReady(task, cb))
-				task.fcTx.Close()
-				require.Zero(t, manager.grantEagerTokens(nil, 1))
-			}
-		})
-	}
+	manager, task := newTaskWithSharedDispatchRate(t)
+
+	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1))
+	require.ErrorIs(t, manager.TaskReady(task, nil), fc.ErrLocalLimiterBlocked)
 }
 
-func TestEagerDispatchBlocksConcurrencyLimitedQueues(t *testing.T) {
+func TestRegularDispatchConsumesRateTokenForEagerDispatch(t *testing.T) {
 	t.Parallel()
-	manager := newGrantTestFCManager(t, &rateLimitManager{
-		wholeQueueLimit: new(simplelimiter.MakeParams(1, 0)),
-	}, clock.NewEventTimeSource().Update(time.Now()))
-	userData := &mockUserDataManager{}
-	manager.userDataManager = userData
-	userData.data = &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
-		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {Config: &taskqueuepb.TaskQueueConfig{
-				QueueConcurrencyLimit: &taskqueuepb.ConcurrencyLimitConfig{ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10}},
-			}},
-		},
-	}}
+	manager, task := newTaskWithSharedDispatchRate(t)
+
+	require.NoError(t, manager.TaskReady(task, nil))
+	task.fcTx.Close()
 	require.Zero(t, manager.grantEagerTokens(nil, 1))
-	userData.data = nil
-	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1), "blocked concurrency grants must not consume rate tokens")
+}
+
+func newTaskWithSharedDispatchRate(t *testing.T) (*fcManager, *internalTask) {
+	t.Helper()
+	rateLimit := &rateLimitManager{
+		wholeQueueLimit: new(simplelimiter.MakeParams(1, 0)),
+	}
+	manager := newGrantTestFCManager(t, rateLimit, clock.NewEventTimeSource().Update(time.Now()))
+	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
+	require.NoError(t, task.updateLimitersFromConfig(manager))
+	return manager, task
 }
 
 func TestEagerDispatchFairnessGrantPreservesOtherKeysCapacity(t *testing.T) {
@@ -269,4 +240,23 @@ func TestEagerDispatchConcurrentGrants(t *testing.T) {
 		total += <-results
 	}
 	require.Equal(t, int32(11), total)
+}
+
+func TestEagerDispatchBlocksConcurrencyLimitedQueues(t *testing.T) {
+	t.Parallel()
+	manager := newGrantTestFCManager(t, &rateLimitManager{
+		wholeQueueLimit: new(simplelimiter.MakeParams(1, 0)),
+	}, clock.NewEventTimeSource().Update(time.Now()))
+	userData := &mockUserDataManager{}
+	manager.userDataManager = userData
+	userData.data = &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {Config: &taskqueuepb.TaskQueueConfig{
+				QueueConcurrencyLimit: &taskqueuepb.ConcurrencyLimitConfig{ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10}},
+			}},
+		},
+	}}
+	require.Zero(t, manager.grantEagerTokens(nil, 1))
+	userData.data = nil
+	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1), "blocked concurrency grants must not consume rate tokens")
 }

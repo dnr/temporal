@@ -16,6 +16,7 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
+	"go.temporal.io/server/service/matching/simplelimiter"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -28,7 +29,8 @@ type fcManager struct {
 	rateLimitManager *rateLimitManager
 	readiness        *fc.Readiness
 
-	// cached limiter keys
+	// cached values
+	nsID                     namespace.ID
 	wholeQueueConcurrencyKey string
 	localKey                 string
 }
@@ -44,37 +46,39 @@ func newFCManager(
 		userDataManager:  userDataManager,
 		rateLimitManager: rateLimitManager,
 		readiness:        readiness,
+		nsID:             namespace.ID(partition.NamespaceId()),
 	}
 	m.wholeQueueConcurrencyKey = m.wholeQueueConcurrencyLimiterKey()
 	m.localKey = m.localLimiterKey()
 	return m
 }
 
+// TaskReady checks if a task is ready to dispatch using the flow control system, using only
+// local information at this phase. On error (not ready), cb will be registered to get a
+// callback when it may be ready. On success, a flow control transaction will be registered on
+// task.fcTx, it should eventually be Closed. Before dispatching the task the rest of the flow
+// control protocol should be followed (see fc.Readiness.NewTx).
 func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
-	nsID := namespace.ID(m.partition.NamespaceId())
-	tx := m.readiness.NewTx(nsID, task, cb)
+	tx := m.readiness.NewTx(m.nsID, task, cb)
 
 	var err error
 	if task.isForwarded() {
-		// The partition that forwarded this task already did Check (on the parentTaskForwarder
-		// match), so we shouldn't block it again here. If we record it as started, we still do
-		// Reserve and Commit, and pass hints back to the forwarding partition.
+		// The partition that forwarded this task already did Check, so we shouldn't Check
+		// again here. If we successfully match it, we Reserve and Commit here, and pass hints
+		// back to the forwarding partition.
 		err = tx.SkipCheck()
 	} else {
 		err = tx.Check()
 	}
 	if err != nil {
-		// tx is closed on error. Don't keep it on the task, which may stay in the matcher for a
-		// while, so that it and the limiter state it references can be garbage collected.
-		tx = nil
+		tx = nil // avoid holding reference to closed tx and limiter state
 	}
 	task.fcTx = tx // attach to task so we can use it in matching engine
 	return err
 }
 
 func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
-	nsID := namespace.ID(m.partition.NamespaceId())
-	m.readiness.CancelAllCallbacks(nsID, cb)
+	m.readiness.CancelAllCallbacks(m.nsID, cb)
 }
 
 func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int32) int32 {
@@ -100,11 +104,10 @@ func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int3
 			return 0
 		}
 	}
-	nsID := namespace.ID(m.partition.NamespaceId())
 	// TODO(fc): Consider: optimize this to Check a batch at once instead of once at a time?
 	granted := int32(0)
 	for ; granted < requested; granted++ {
-		tx := m.readiness.NewTx(nsID, task, nil)
+		tx := m.readiness.NewTx(m.nsID, task, nil)
 		if err := tx.Check(); err != nil {
 			break
 		}
@@ -128,7 +131,7 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	cfg := userData.GetData().GetPerType()[int32(tqType)].GetConfig()
 	cfgVersion := userData.GetVersion()
 	limiters = m.updateWholeQueueConcurrencyLimiter(cfg, cfgVersion, limiters)
-	limiters = m.updateLocalRateLimiter(limiters)
+	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
 	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
 	return limiters, nil
 }
@@ -147,13 +150,12 @@ func (m *fcManager) updateWholeQueueConcurrencyLimiter(cfg *taskqueuepb.TaskQueu
 	return m.removeLimiter(lim, limiters)
 }
 
-func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter) []fc.Limiter {
+func (m *fcManager) updateLocalRateLimiter(limiters []fc.Limiter, wholeQueueLimit *simplelimiter.Params) []fc.Limiter {
 	lim := fc.Limiter{
 		Type:   enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT,
 		Key:    m.localKey,
 		Source: fc.LimiterSourceConfig,
 	}
-	wholeQueueLimit := m.rateLimitManager.GetWholeQueueLimit()
 	if wholeQueueLimit == nil || !wholeQueueLimit.Limited() && !wholeQueueLimit.Never() {
 		// currently there is always some whole queue limit (after Start), so this is unreachable
 		return m.removeLimiter(lim, limiters)

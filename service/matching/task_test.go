@@ -6,13 +6,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
-
-	"github.com/stretchr/testify/require"
 )
 
 func TestTaskFinishResult(t *testing.T) {

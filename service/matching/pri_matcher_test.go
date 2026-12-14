@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -43,6 +44,8 @@ type PriMatcherSuite struct {
 	suite.Suite
 	controller *gomock.Controller
 	logger     log.Logger
+	// metricsHandler is used by newTestMatcher. It acts as a no-op until a test starts a capture.
+	metricsHandler *metricstest.CaptureHandler
 }
 
 func TestPriMatcherSuite(t *testing.T) {
@@ -53,6 +56,7 @@ func TestPriMatcherSuite(t *testing.T) {
 func (s *PriMatcherSuite) SetupTest() {
 	s.controller = gomock.NewController(s.T())
 	s.logger = testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	s.metricsHandler = metricstest.NewCaptureHandler()
 }
 
 var testMatcherTaskQueue = tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
@@ -103,7 +107,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.client,
 		opts.validator,
 		s.logger,
-		metrics.NoopMetricsHandler,
+		s.metricsHandler,
 		newFCManager(partition, userDataManager, rateLimitManager, readiness),
 		func(syncMatchOutcome) {}, // onBlocked
 		func() {},                 // markAlive
@@ -383,7 +387,7 @@ func (s *PriMatcherSuite) TestForwardTaskAppliesLimiterHints() {
 		offer := func() syncMatchOutcome {
 			task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
 			cfg.setDefaultPriority(task)
-			outcome, err := tm.Offer(ctx, task)
+			outcome, _, err := tm.Offer(ctx, task)
 			require.NoError(t, err)
 			return outcome
 		}
@@ -444,7 +448,7 @@ func (s *PriMatcherSuite) TestChildOfferForwardsToParent() {
 				synctest.Wait() // let the task forwarder get in place
 
 				task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
-				outcome, err := tm.Offer(ctx, task)
+				outcome, _, err := tm.Offer(ctx, task)
 				require.NoError(t, err)
 				require.Equal(t, tc.wantOutcome, outcome)
 				require.NotNil(t, req)
@@ -454,6 +458,57 @@ func (s *PriMatcherSuite) TestChildOfferForwardsToParent() {
 			})
 		})
 	}
+}
+
+func (s *PriMatcherSuite) TestChildRefundsAndRetriesBacklogAfterRemoteSyncMatchFailure() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		controller := gomock.NewController(t)
+		client := matchingservicemock.NewMockMatchingServiceClient(controller)
+		validator := NewMocktaskValidator(controller)
+		validator.EXPECT().maybeValidate(gomock.Any(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).Return(true).Times(2)
+		child := testMatcherTaskQueue.NormalPartition(1)
+		matcher := s.newTestMatcher(t.Context(), testMatcherOpts{partition: child, client: client, validator: validator})
+		defer matcher.Stop()
+		rate := matcher.data.fcManager.rateLimitManager
+		rate.SetEffectiveRPSAndSourceForTesting(1, enumspb.RATE_LIMIT_SOURCE_API)
+		rate.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+		gomock.InOrder(
+			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, errRemoteSyncMatchFailed),
+			client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(&matchingservice.AddWorkflowTaskResponse{}, nil),
+		)
+
+		queue := NewMockphysicalTaskQueueManager(controller)
+		reader := &priTaskReader{backlogMgr: &priBacklogManagerImpl{pqMgr: queue, metricsHandler: metrics.NoopMetricsHandler}}
+		completed := make(chan taskResponse, 1)
+		task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
+			TaskId: 1, Data: &persistencespb.TaskInfo{CreateTime: timestamppb.Now()},
+		}, func(task *internalTask, res taskResponse) {
+			if res.err() != nil {
+				reader.completeTask(task, res)
+				return
+			}
+			completed <- res
+		})
+		task.resetMatcherState()
+		queue.EXPECT().AddSpooledTask(task).DoAndReturn(matcher.AddTask).Times(1)
+		require.NoError(t, matcher.AddTask(task))
+
+		first := matcher.data.MatchPollerImmediately(&waitingPoller{taskForwarderType: parentTaskForwarder})
+		require.NotNil(t, first)
+		_, err := matcher.forwardTask(first.task)
+		require.ErrorIs(t, err, errRemoteSyncMatchFailed)
+		require.Empty(t, completed)
+
+		// The retry can take the returned child token without advancing the child's clock.
+		retry := matcher.data.MatchPollerImmediately(&waitingPoller{taskForwarderType: parentTaskForwarder})
+		require.NotNil(t, retry)
+		require.Same(t, task, retry.task)
+		_, err = matcher.forwardTask(retry.task)
+		require.NoError(t, err)
+		require.Equal(t, taskResponse{forwarded: true}, await.Rcv(t, completed))
+		require.Zero(t, matcher.data.fcManager.grantEagerTokens(nil, 1))
+	})
 }
 
 // TestChildOfferQueryForwardsToParent checks that a query offered on a child partition with no
@@ -534,7 +589,7 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			tm.Start()
 			defer tm.Stop()
 
-			outcome, err := tm.Offer(ctx, newSyncTask(nil))
+			outcome, _, err := tm.Offer(ctx, newSyncTask(nil))
 			require.NoError(t, err)
 			require.Equal(t, syncMatchNoPoller, outcome)
 		})
@@ -548,7 +603,7 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			tm.Start()
 			defer tm.Stop()
 
-			outcome, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_HISTORY)))
+			outcome, _, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_HISTORY)))
 			require.NoError(t, err)
 			require.Equal(t, syncMatchNoPoller, outcome)
 		})
@@ -567,7 +622,7 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			var outcome syncMatchOutcome
 			var offerErr error
 			go func() {
-				outcome, offerErr = tm.Offer(ctx, task)
+				outcome, _, offerErr = tm.Offer(ctx, task)
 				offerDone.Store(true)
 			}()
 			time.Sleep(time.Minute) //nolint:forbidigo // virtual time
@@ -603,11 +658,144 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			_ = tm.AddTask(backlogTask)
 			synctest.Wait()
 
-			outcome, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_DB_BACKLOG)))
+			outcome, _, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_DB_BACKLOG)))
 			require.NoError(t, err)
 			require.Equal(t, syncMatchBacklogPresent, outcome)
 		})
 	})
+}
+
+func pollSuccessCounts(c *metricstest.Capture) (pollSuccess, pollSuccessSync int) {
+	snap := c.Snapshot()
+	return len(snap[metrics.PollSuccessPerTaskQueueCounter.Name()]),
+		len(snap[metrics.PollSuccessWithSyncPerTaskQueueCounter.Name()])
+}
+
+// TestPollSuccessRecordedOnSuccessfulDispatch checks that poll_success is recorded only when a
+// polled backlog task's dispatch succeeds, so a task that is dropped or retried leaves the backlog
+// once across poll_success and tasks_dropped.
+func (s *PriMatcherSuite) TestPollSuccessRecordedOnSuccessfulDispatch() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tm := s.newTestMatcher(ctx, testMatcherOpts{})
+		tm.Start()
+		defer tm.Stop()
+		capture := s.metricsHandler.StartCapture()
+		defer s.metricsHandler.StopCapture(capture)
+
+		// The root validator may take the task and send it back for reprocessing; put it back so
+		// the poll still gets it.
+		done := make(chan taskResponse, 1)
+		var task *internalTask
+		task = newTestBacklogTask(0, func(_ *internalTask, res taskResponse) {
+			if errors.Is(res.err(), errReprocessTask) {
+				task.resetMatcherState()
+				_ = tm.AddTask(task)
+				return
+			}
+			done <- res
+		})
+		dispatch := func(finishErr error) {
+			task.resetMatcherState()
+			_ = tm.AddTask(task)
+			polled, err := tm.Poll(ctx, &pollMetadata{})
+			require.NoError(t, err)
+			polled.finish(finishErr)
+			<-done
+		}
+
+		for _, err := range []error{
+			dropReasonNotFound,                   // e.g. RecordTaskStarted: NotFound
+			dropReasonExpiredMemory,              // found expired after the poll
+			serviceerror.NewUnavailable("retry"), // transient start error
+		} {
+			dispatch(err)
+			n, _ := pollSuccessCounts(capture)
+			require.Zero(t, n, "poll_success recorded for unsuccessful dispatch: %v", err)
+		}
+
+		dispatch(nil)
+		n, nSync := pollSuccessCounts(capture)
+		require.Equal(t, 1, n)
+		require.Zero(t, nSync)
+	})
+}
+
+// TestOfferDispatchMetrics checks the metrics recorded for a task offered to a waiting poller:
+// poll_success_sync counts only tasks from history (not backlog tasks forwarded to the root), and a
+// task dropped at dispatch is recorded in tasks_dropped by Offer, since Offer still reports it as
+// matched so that it isn't spooled.
+func (s *PriMatcherSuite) TestOfferDispatchMetrics() {
+	for _, tc := range []struct {
+		name     string
+		source   enumsspb.TaskSource
+		drop     dropReason
+		wantSync int
+	}{
+		{"HistoryTask", enumsspb.TASK_SOURCE_HISTORY, dropReasonUnspecified, 1},
+		{"ForwardedBacklogTask", enumsspb.TASK_SOURCE_DB_BACKLOG, dropReasonUnspecified, 0},
+		{"DroppedHistoryTask", enumsspb.TASK_SOURCE_HISTORY, dropReasonNotFound, 0},
+		{"DroppedForwardedBacklogTask", enumsspb.TASK_SOURCE_DB_BACKLOG, dropReasonExpiredMemory, 0},
+	} {
+		s.Run(tc.name, func() {
+			synctest.Test(s.T(), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				tm := s.newTestMatcher(ctx, testMatcherOpts{})
+				tm.Start()
+				defer tm.Stop()
+				capture := s.metricsHandler.StartCapture()
+				defer s.metricsHandler.StopCapture(capture)
+
+				var polled *internalTask
+				var pollErr error
+				pollDone := make(chan struct{})
+				go func() {
+					polled, pollErr = tm.Poll(ctx, &pollMetadata{})
+					close(pollDone)
+				}()
+				synctest.Wait() // poller is waiting, so the offer matches immediately
+
+				forwardInfo := &taskqueuespb.TaskForwardInfo{
+					SourcePartition: testMatcherTaskQueue.NormalPartition(1).RpcName(),
+					TaskSource:      tc.source,
+				}
+				task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, forwardInfo, 0, nil)
+				var outcome syncMatchOutcome
+				var offerErr error
+				offerDone := make(chan struct{})
+				go func() {
+					outcome, _, offerErr = tm.Offer(ctx, task)
+					close(offerDone)
+				}()
+				<-pollDone
+				require.NoError(t, pollErr)
+				n, _ := pollSuccessCounts(capture)
+				require.Zero(t, n, "poll_success recorded before the dispatch finished")
+
+				if tc.drop == dropReasonUnspecified {
+					polled.finish(nil)
+				} else {
+					polled.finish(tc.drop)
+				}
+				<-offerDone
+				require.NoError(t, offerErr)
+				require.Equal(t, syncMatchSuccess, outcome)
+				n, nSync := pollSuccessCounts(capture)
+				dropped := capture.Snapshot()[metrics.DroppedTasksCounter.Name()]
+				if tc.drop == dropReasonUnspecified {
+					require.Equal(t, 1, n)
+					require.Empty(t, dropped)
+				} else {
+					require.Zero(t, n)
+					require.Len(t, dropped, 1)
+					require.Equal(t, tc.drop.tag().Value, dropped[0].Tags["reason"])
+				}
+				require.Equal(t, tc.wantSync, nSync)
+			})
+		})
+	}
 }
 
 // TestRootOfferQueryNoRecentPoller checks that a query on the root partition fails fast with
@@ -930,7 +1118,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 			tm.data.lock.Lock()
 			defer tm.data.lock.Unlock()
 			return tm.data.pollers.Len() >= 2
-		}, time.Second, time.Millisecond)
+		}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 		done := make(chan taskResponse, 3)
 		for id := int64(1); id <= 3; id++ {
@@ -1565,41 +1753,77 @@ func (s *PriMatcherSuite) TestSingleSessionWaitingPollContext() {
 	}
 }
 
-func (s *PriMatcherSuite) TestValidatorBatchBypassesFlowControl() {
-	for _, tc := range []struct {
-		name  string
-		rate  float64
-		valid bool
-	}{
-		{name: "zero rate still validates", rate: 0},
-		{name: "validation does not consume tokens", rate: 1, valid: true},
-	} {
-		s.Run(tc.name, func() {
-			mockValidator := NewMocktaskValidator(gomock.NewController(s.T()))
-			mockValidator.EXPECT().maybeValidate(gomock.Any(), gomock.Any()).Return(tc.valid).Times(2)
-			tm := s.newTestMatcher(s.T().Context(), testMatcherOpts{
-				validator: mockValidator,
-				config:    func(cfg *taskQueueConfig) { cfg.ValidatorBatchSize = func() int { return 2 } },
-			})
-			defer tm.Stop()
-			tm.data.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(tc.rate, enumspb.RATE_LIMIT_SOURCE_API)
-			tm.data.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
-			done := make(chan taskResponse, 2)
-			for id := int64(1); id <= 2; id++ {
-				s.Require().NoError(tm.AddTask(s.newBacklogTask(id, done)))
-			}
-			tm.Start()
-			for range 2 {
-				res := await.Rcv(s.T(), done)
-				if tc.valid {
-					s.Require().ErrorIs(res.err(), errReprocessTask)
-				} else {
-					s.Equal(dropReasonInvalid, res.dropReason)
-				}
-			}
-			if tc.valid {
-				s.Equal(int32(1), tm.data.fcManager.grantEagerTokens(nil, 1))
-			}
+func (s *PriMatcherSuite) TestSessionQueueDrainsAtZeroDispatchRate() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		matcher := s.newTestMatcher(ctx, testMatcherOpts{
+			config: func(cfg *taskQueueConfig) {
+				cfg.SessionWorkerQueueDrainMaxRatePerSecond = func() float64 { return 1 }
+			},
 		})
+		defer matcher.Stop()
+		rate := matcher.data.fcManager.rateLimitManager
+		rate.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+		rate.UpdateSimpleRateLimitWithBurstForTesting(0)
+		completed := make(chan taskResponse, 1)
+		task := s.newBacklogTask(1, completed)
+		require.NoError(t, matcher.AddTask(task))
+
+		// An ordinary poll is blocked, but the drain can still hand the task to History.
+		require.Nil(t, matcher.data.MatchPollerImmediately(&waitingPoller{}))
+		var unbound []*persistencespb.AllocatedTaskInfo
+		drained := false
+		matcher.drainSessionWorkerQueue(
+			func(_ context.Context, task *persistencespb.AllocatedTaskInfo) error {
+				unbound = append(unbound, task)
+				return nil
+			},
+			func() bool { return len(unbound) > 0 },
+			func(done bool) { drained = done },
+		)
+
+		require.True(t, drained)
+		require.Equal(t, []*persistencespb.AllocatedTaskInfo{task.event.AllocatedTaskInfo}, unbound)
+		require.Equal(t, taskResponse{dropReason: dropReasonSessionWorkerQueueDraining}, await.Rcv(t, completed))
+	})
+}
+
+func (s *PriMatcherSuite) TestValidatorBatchRunsAtZeroRate() {
+	s.testValidatorBatchBypassesFlowControl(0, false)
+}
+
+func (s *PriMatcherSuite) TestValidatorBatchPreservesRateTokens() {
+	s.testValidatorBatchBypassesFlowControl(1, true)
+}
+
+func (s *PriMatcherSuite) testValidatorBatchBypassesFlowControl(rate float64, valid bool) {
+	s.T().Helper()
+	mockValidator := NewMocktaskValidator(gomock.NewController(s.T()))
+	mockValidator.EXPECT().maybeValidate(gomock.Any(), gomock.Any()).Return(valid).Times(2)
+	tm := s.newTestMatcher(s.T().Context(), testMatcherOpts{
+		validator: mockValidator,
+		config:    func(cfg *taskQueueConfig) { cfg.ValidatorBatchSize = func() int { return 2 } },
+	})
+	defer tm.Stop()
+	tm.data.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(rate, enumspb.RATE_LIMIT_SOURCE_API)
+	tm.data.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	done := make(chan taskResponse, 2)
+	for id := int64(1); id <= 2; id++ {
+		s.Require().NoError(tm.AddTask(s.newBacklogTask(id, done)))
+	}
+	tm.Start()
+
+	for range 2 {
+		res := await.Rcv(s.T(), done)
+		if valid {
+			s.Require().ErrorIs(res.err(), errReprocessTask)
+		} else {
+			s.Equal(dropReasonInvalid, res.dropReason)
+		}
+	}
+	if valid {
+		s.Equal(int32(1), tm.data.fcManager.grantEagerTokens(nil, 1))
 	}
 }

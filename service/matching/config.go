@@ -133,9 +133,10 @@ type (
 		VisibilityDisableOrderByClause          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		VisibilityEnableManualPagination        dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
-		ListNexusEndpointsLongPollTimeout dynamicconfig.DurationPropertyFn
-		NexusEndpointsRefreshInterval     dynamicconfig.DurationPropertyFn
-		MinDispatchTaskTimeout            dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		ListNexusEndpointsLongPollTimeout  dynamicconfig.DurationPropertyFn
+		NexusEndpointsRefreshInterval      dynamicconfig.DurationPropertyFn
+		MinDispatchTaskTimeout             dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		LatencySensitiveMinDispatchTimeout dynamicconfig.DurationPropertyFnWithNamespaceFilter
 
 		PollerScalingBacklogAgeScaleUp      dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		PollerScalingWaitTime               dynamicconfig.DurationPropertyFnWithTaskQueueFilter
@@ -388,9 +389,10 @@ func NewConfig(
 		VisibilityDisableOrderByClause:          dynamicconfig.VisibilityDisableOrderByClause.Get(dc),
 		VisibilityEnableManualPagination:        dynamicconfig.VisibilityEnableManualPagination.Get(dc),
 
-		ListNexusEndpointsLongPollTimeout: dynamicconfig.MatchingListNexusEndpointsLongPollTimeout.Get(dc),
-		NexusEndpointsRefreshInterval:     dynamicconfig.MatchingNexusEndpointsRefreshInterval.Get(dc),
-		MinDispatchTaskTimeout:            nexusoperations.MinDispatchTaskTimeout.Get(dc),
+		ListNexusEndpointsLongPollTimeout:  dynamicconfig.MatchingListNexusEndpointsLongPollTimeout.Get(dc),
+		NexusEndpointsRefreshInterval:      dynamicconfig.MatchingNexusEndpointsRefreshInterval.Get(dc),
+		MinDispatchTaskTimeout:             nexusoperations.MinDispatchTaskTimeout.Get(dc),
+		LatencySensitiveMinDispatchTimeout: dynamicconfig.MatchingLatencySensitiveMinDispatchTimeout.Get(dc),
 
 		PollerScalingBacklogAgeScaleUp:      dynamicconfig.MatchingPollerScalingBacklogAgeScaleUp.Get(dc),
 		PollerScalingWaitTime:               dynamicconfig.MatchingPollerScalingWaitTime.Get(dc),
@@ -606,5 +608,4 @@ func (c *taskQueueConfig) setDefaultPriority(task *internalTask) {
 	if task.effectivePriority == 0 {
 		task.effectivePriority = effectivePriorityFactor * c.DefaultPriorityKey
 	}
-	task.defaultPriorityKey = int8(c.DefaultPriorityKey)
 }

@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -107,7 +108,7 @@ func (s *flowControlTestSuite) TestWorkflowTaskConcurrencyLimit() {
 			ID:        fmt.Sprintf("%s-%d", tv.WorkflowID(), i),
 			TaskQueue: taskQueue,
 		}, workflowType)
-		s.Require().NoError(err)
+		s.NoError(err)
 	}
 
 	workers := make([]worker.Worker, 0, flowControlWorkerCount)
@@ -116,7 +117,7 @@ func (s *flowControlTestSuite) TestWorkflowTaskConcurrencyLimit() {
 			MaxConcurrentWorkflowTaskExecutionSize: 2,
 		})
 		w.RegisterWorkflowWithOptions(workflowFn, workflow.RegisterOptions{Name: workflowType})
-		s.Require().NoError(w.Start())
+		s.NoError(w.Start())
 		workers = append(workers, w)
 	}
 	defer stopWorkers(workers)
@@ -138,7 +139,7 @@ func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningWorkflowTaskSlots
 			TaskQueue:           taskQueue,
 			WorkflowTaskTimeout: time.Minute,
 		}, tv.WorkflowType().GetName())
-		s.Require().NoError(err)
+		s.NoError(err)
 	}
 	pollWorkflowTask := func() *workflowservice.PollWorkflowTaskQueueResponse {
 		ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
@@ -148,7 +149,7 @@ func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningWorkflowTaskSlots
 			TaskQueue: tv.TaskQueue(),
 			Identity:  tv.WorkerIdentity(),
 		})
-		s.Require().NoError(err)
+		s.NoError(err)
 		return response
 	}
 
@@ -166,12 +167,12 @@ func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningWorkflowTaskSlots
 			"",
 			"test workflow closure",
 		)
-		s.Require().NoError(err)
+		s.NoError(err)
 		startWorkflow(fmt.Sprintf("%s-replacement-%d", tv.WorkflowID(), i))
 	}
 	for range closeCount {
 		response := pollWorkflowTask()
-		s.Require().Contains(response.GetWorkflowExecution().GetWorkflowId(), "-replacement-")
+		s.Contains(response.GetWorkflowExecution().GetWorkflowId(), "-replacement-")
 	}
 }
 
@@ -217,10 +218,10 @@ func (s *flowControlTestSuite) TestActivityTimeoutReleasesSlots() {
 	defer stopWorkers(workers)
 	defer close(unblockActivities)
 
-	s.Require().Eventually(
+	s.AwaitTrue(
 		func() bool { return activitiesStarted.Load() == int32(activityCount) },
-		10*time.Second,
-		100*time.Millisecond,
+		await.Timeout(10*time.Second),
+		await.PollFixed(100*time.Millisecond),
 	)
 }
 
@@ -244,7 +245,7 @@ func (s *flowControlTestSuite) TestActivityRetriesReleaseAttemptSlots() {
 	defer stopWorkers(workers)
 
 	s.waitAndVerifyConcurrency(tracker)
-	s.Require().Positive(retryCount.Load())
+	s.Positive(retryCount.Load())
 }
 
 func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningActivitySlots() {
@@ -278,7 +279,7 @@ func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningActivitySlots() {
 
 	workflowWorker := worker.New(env.SdkClient(), taskQueue, worker.Options{LocalActivityWorkerOnly: true})
 	workflowWorker.RegisterWorkflowWithOptions(workflowFn, workflow.RegisterOptions{Name: workflowType})
-	s.Require().NoError(workflowWorker.Start())
+	s.NoError(workflowWorker.Start())
 	workers := append([]worker.Worker{workflowWorker}, s.startActivityWorkers(env, taskQueue, activityType, activityFn)...)
 	defer stopWorkers(workers)
 	defer close(unblockActivities)
@@ -287,29 +288,29 @@ func (s *flowControlTestSuite) TestWorkflowCloseReleasesRunningActivitySlots() {
 		ID:        tv.WithWorkflowIDNumber(1).WorkflowID(),
 		TaskQueue: taskQueue,
 	}, workflowType, firstWorkflowActivityCount)
-	s.Require().NoError(err)
-	s.Require().Eventually(
+	s.NoError(err)
+	s.AwaitTrue(
 		func() bool { return activitiesStarted.Load() == firstWorkflowActivityCount },
-		10*time.Second,
-		100*time.Millisecond,
+		await.Timeout(10*time.Second),
+		await.PollFixed(100*time.Millisecond),
 	)
 
 	err = env.SdkClient().TerminateWorkflow(s.Context(), firstRun.GetID(), firstRun.GetRunID(), "test workflow closure")
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	secondRun, err := env.SdkClient().ExecuteWorkflow(s.Context(), sdkclient.StartWorkflowOptions{
 		ID:        tv.WithWorkflowIDNumber(2).WorkflowID(),
 		TaskQueue: taskQueue,
 	}, workflowType, flowControlConcurrencyLimit)
-	s.Require().NoError(err)
-	s.Require().Eventually(
+	s.NoError(err)
+	s.AwaitTrue(
 		func() bool {
 			return activitiesStarted.Load() == firstWorkflowActivityCount+flowControlConcurrencyLimit
 		},
-		10*time.Second,
-		100*time.Millisecond,
+		await.Timeout(10*time.Second),
+		await.PollFixed(100*time.Millisecond),
 	)
-	s.Require().NoError(env.SdkClient().TerminateWorkflow(
+	s.NoError(env.SdkClient().TerminateWorkflow(
 		s.Context(),
 		secondRun.GetID(),
 		secondRun.GetRunID(),
@@ -356,10 +357,10 @@ func (s *flowControlTestSuite) TestStandaloneActivityTimeoutReleasesSlots() {
 	defer stopWorkers(workers)
 	defer close(unblockActivities)
 
-	s.Require().Eventually(
+	s.AwaitTrue(
 		func() bool { return activitiesStarted.Load() == int32(activityCount) },
-		10*time.Second,
-		100*time.Millisecond,
+		await.Timeout(10*time.Second),
+		await.PollFixed(100*time.Millisecond),
 	)
 }
 
@@ -381,7 +382,7 @@ func (s *flowControlTestSuite) TestStandaloneActivityRetriesReleaseAttemptSlots(
 	defer stopWorkers(workers)
 
 	s.waitAndVerifyConcurrency(tracker)
-	s.Require().Positive(retryCount.Load())
+	s.Positive(retryCount.Load())
 }
 
 func (s *flowControlTestSuite) TestStandaloneActivityTerminateReleasesRunningSlots() {
@@ -411,16 +412,16 @@ func (s *flowControlTestSuite) TestStandaloneActivityTerminateReleasesRunningSlo
 			TaskQueue:           tv.TaskQueue(),
 			StartToCloseTimeout: durationpb.New(time.Minute),
 		})
-		s.Require().NoError(err)
+		s.NoError(err)
 	}
 
 	for i := range terminatedActivityCount {
 		startActivity(fmt.Sprintf("%s-terminated-%d", tv.ActivityID(), i))
 	}
-	s.Require().Eventually(
+	s.AwaitTrue(
 		func() bool { return activitiesStarted.Load() == terminatedActivityCount },
-		10*time.Second,
-		100*time.Millisecond,
+		await.Timeout(10*time.Second),
+		await.PollFixed(100*time.Millisecond),
 	)
 	for i := range terminatedActivityCount {
 		_, err := env.FrontendClient().TerminateActivityExecution(s.Context(), &workflowservice.TerminateActivityExecutionRequest{
@@ -428,18 +429,18 @@ func (s *flowControlTestSuite) TestStandaloneActivityTerminateReleasesRunningSlo
 			ActivityId: fmt.Sprintf("%s-terminated-%d", tv.ActivityID(), i),
 			Reason:     "test activity termination",
 		})
-		s.Require().NoError(err)
+		s.NoError(err)
 	}
 
 	for i := range flowControlConcurrencyLimit {
 		startActivity(fmt.Sprintf("%s-replacement-%d", tv.ActivityID(), i))
 	}
-	s.Require().Eventually(
+	s.AwaitTrue(
 		func() bool {
 			return activitiesStarted.Load() == terminatedActivityCount+flowControlConcurrencyLimit
 		},
-		10*time.Second,
-		100*time.Millisecond,
+		await.Timeout(10*time.Second),
+		await.PollFixed(100*time.Millisecond),
 	)
 }
 
@@ -464,7 +465,7 @@ func (s *flowControlTestSuite) scheduleWorkflowActivities(
 		ID:        tv.WorkflowID(),
 		TaskQueue: tv.TaskQueue().GetName(),
 	}, tv.WorkflowType().GetName())
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	_, err = env.TaskPoller().PollAndHandleWorkflowTask(
 		tv,
@@ -489,7 +490,7 @@ func (s *flowControlTestSuite) scheduleWorkflowActivities(
 		},
 		taskpoller.WithContext(s.Context()),
 	)
-	s.Require().NoError(err)
+	s.NoError(err)
 }
 
 func (s *flowControlTestSuite) startStandaloneActivities(
@@ -508,7 +509,7 @@ func (s *flowControlTestSuite) startStandaloneActivities(
 			StartToCloseTimeout: durationpb.New(startToCloseTimeout),
 			RetryPolicy:         retryPolicy,
 		})
-		s.Require().NoError(err)
+		s.NoError(err)
 	}
 }
 
@@ -526,7 +527,7 @@ func (s *flowControlTestSuite) setConcurrencyLimit(
 			Reason:           "functional test",
 		},
 	})
-	s.Require().NoError(err)
+	s.NoError(err)
 }
 
 func (s *flowControlTestSuite) startActivityWorkers(
@@ -542,18 +543,18 @@ func (s *flowControlTestSuite) startActivityWorkers(
 			DisableWorkflowWorker:              true,
 		})
 		w.RegisterActivityWithOptions(activityFn, sdkactivity.RegisterOptions{Name: activityType})
-		s.Require().NoError(w.Start())
+		s.NoError(w.Start())
 		workers = append(workers, w)
 	}
 	return workers
 }
 
 func (s *flowControlTestSuite) waitAndVerifyConcurrency(tracker *concurrencyTracker) {
-	s.Require().True(tracker.wait(30 * time.Second))
-	s.Require().Equal(flowControlConcurrencyLimit, tracker.maximum.Load())
+	s.True(tracker.wait(30 * time.Second))
+	s.Equal(flowControlConcurrencyLimit, tracker.maximum.Load())
 }
 
-func (*flowControlTestSuite) retryPolicy() *commonpb.RetryPolicy {
+func (s *flowControlTestSuite) retryPolicy() *commonpb.RetryPolicy {
 	return &commonpb.RetryPolicy{
 		InitialInterval:    durationpb.New(100 * time.Millisecond),
 		BackoffCoefficient: 1,

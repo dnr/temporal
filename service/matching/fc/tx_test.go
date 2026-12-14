@@ -341,8 +341,19 @@ func concurrencyHint(gen int64, slots int32) *taskqueuespb.LimiterHint {
 	}
 }
 
+func newHintTestReadiness(t *testing.T, client fcpb.ConcurrencyServiceClient) *Readiness {
+	t.Helper()
+	cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+	cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
+		return streambatcher.BatcherOptions{MaxItems: 1, IdleTime: time.Second}
+	}
+	r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+	t.Cleanup(r.Stop)
+	return r
+}
+
 func TestSkipCheck_DoesNotBlock(t *testing.T) {
-	r, _ := newTestReadiness(t, newHintTestClient(nil))
+	r := newHintTestReadiness(t, newHintTestClient(nil))
 	setTokens(r, 1, 0)
 	task := newConcurrencyTestTask()
 	// a local rate limiter that's always blocked
@@ -377,7 +388,7 @@ func TestSkipCheck_InvalidState(t *testing.T) {
 }
 
 func TestHints_FromReserveAndCommit(t *testing.T) {
-	r, _ := newTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+	r := newHintTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
 		if len(req.ReserveSlots) > 0 {
 			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
 		}
@@ -396,7 +407,7 @@ func TestHints_FromReserveAndCommit(t *testing.T) {
 }
 
 func TestHints_FromBlockedReserve(t *testing.T) {
-	r, _ := newTestReadiness(t, newHintTestClient(func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+	r := newHintTestReadiness(t, newHintTestClient(func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
 		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{false}}
 	}))
 
@@ -444,7 +455,7 @@ func TestHints_SharedByBatchedCallers(t *testing.T) {
 }
 
 func TestHints_OnlyForForwardedTasks(t *testing.T) {
-	r, _ := newTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
+	r := newHintTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
 		if len(req.ReserveSlots) > 0 {
 			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
 		}

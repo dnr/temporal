@@ -13,12 +13,7 @@ import (
 	"go.temporal.io/server/common/rpc/httpfaults"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	matchinghooks "go.temporal.io/server/service/matching/hooks"
-	testxhooks "go.temporal.io/testx/testhooks"
-	"go.uber.org/fx"
-)
-
-var Module = fx.Options(
-	fx.Provide(NewTestHooks),
+	testxhooks "go.temporal.io/testx/failpoint/testonlyfailpoint"
 )
 
 // HistoryPassiveReplicationTestHook defines the test-only seams used to replace an
@@ -35,7 +30,6 @@ type HistoryPassiveReplicationTestHook interface {
 // Try to avoid global scope as it requires a dedicated test cluster.
 var (
 	MatchingTaskHookFactory                     = testxhooks.NewKey[matchinghooks.TaskHookFactory, namespace.ID]()
-	MatchingDisableSyncMatch                    = testxhooks.NewKey[bool, namespace.ID]()
 	MatchingLBForceReadPartition                = testxhooks.NewKey[int, namespace.ID]()
 	MatchingLBForceWritePartition               = testxhooks.NewKey[int, namespace.ID]()
 	UpdateWithStartInBetweenLockAndStart        = testxhooks.NewKey[func(), namespace.ID]()
@@ -54,6 +48,7 @@ var (
 	// test stack for one namespace. Production builds always report it as unset.
 	HistoryPassiveReplicationTest       = testxhooks.NewKey[HistoryPassiveReplicationTestHook, namespace.ID]()
 	HistoryDLQTaskDeleteInterceptor     = testxhooks.NewGlobalKey[func(context.Context, *historyservice.DeleteDLQTasksRequest, func(context.Context, *historyservice.DeleteDLQTasksRequest) (*historyservice.DeleteDLQTasksResponse, error)) (*historyservice.DeleteDLQTasksResponse, error)]()
+	HistoryDLQErrorRulesPublished       = testxhooks.NewGlobalKey[func()]()
 	NamespaceReplicationTaskInterceptor = testxhooks.NewKey[func(context.Context, *replicationspb.NamespaceTaskAttributes, func() error) error, namespace.Name]()
 	// NamespaceReplicationBeforeLocalCommit injects a test failure after the
 	// metadata write succeeds but before the CHASM component commit begins.

@@ -2,6 +2,7 @@ package fc
 
 import (
 	"go.temporal.io/api/serviceerror"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/simplelimiter"
@@ -41,7 +42,7 @@ func (rs *readinessShard) getLocalLimiter(nsID namespace.ID, key string) *localL
 		return lls
 	}
 	lls := &localLimiterState{
-		limiterStateBase: limiterStateBase{rs: rs, pins: 1, mapKey: mapkey, namespaceLen: uint16(len(nsID))},
+		limiterStateBase: limiterStateBase{rs: rs, pins: 1, mapKey: mapkey, namespaceLen: uint16(len(nsID)), limiterType: uint16(enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT)},
 		params:           simplelimiter.NoLimit(),
 	}
 	rs.localLimiters[mapkey] = lls

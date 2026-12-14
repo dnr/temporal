@@ -3,14 +3,41 @@ package fc
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
+func TestCleanupWorkerCollectsAfterIdleInterval(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := newTestReadiness(t, nil)
+		lim := r.getLocalLimiter(namespace.ID("ns"), "key")
+		lim.unpin()
+		cachedLimiter := func() *localLimiterState {
+			lim.rs.lock.Lock()
+			defer lim.rs.lock.Unlock()
+			return lim.rs.localLimiters[lim.mapKey]
+		}
+
+		r.Start()
+		synctest.Wait()
+		await.Rcv(t, time.After(defaultCleanupOptions.IdleInterval-time.Nanosecond))
+		synctest.Wait()
+		require.Same(t, lim, cachedLimiter())
+
+		await.Rcv(t, time.After(time.Nanosecond))
+		synctest.Wait()
+		require.Nil(t, cachedLimiter())
+	})
+}
+
 func TestCleanupBatchCursor(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	var limiters []*localLimiterState
 	for i := range 600 {
@@ -33,6 +60,7 @@ func TestCleanupBatchCursor(t *testing.T) {
 }
 
 func TestCleanupAllocationCredits(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	state := cleanupState{nextSweep: ts.Now().Add(time.Hour)}
 	require.Equal(t, defaultCleanupOptions.IdleInterval, r.cleanupPass(&state))
@@ -59,6 +87,7 @@ func TestCleanupAllocationCredits(t *testing.T) {
 }
 
 func TestCleanupCreditsWithPinnedAllocations(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestReadiness(t, nil)
 	lim := r.getLocalLimiter(namespace.ID("ns"), "key")
 	var state cleanupState
@@ -71,6 +100,7 @@ func TestCleanupCreditsWithPinnedAllocations(t *testing.T) {
 }
 
 func TestCleanupRotatesAcrossShards(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	opts := defaultCleanupOptions
 	opts.BatchSize = 2
@@ -95,6 +125,7 @@ func TestCleanupRotatesAcrossShards(t *testing.T) {
 }
 
 func TestCleanupSnapshotsConfigAndResetsAllocations(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	reads := 0
 	r.config.concurrencyRetention = func() time.Duration {

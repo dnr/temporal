@@ -1,7 +1,6 @@
 package matching
 
 import (
-	"cmp"
 	"context"
 	"sync/atomic"
 	"time"
@@ -80,6 +79,9 @@ type (
 		// max(taskDirectiveRevisionNumber, routingConfigRevisionNumber) for the task.
 		taskDispatchRevisionNumber    int64
 		targetWorkerDeploymentVersion *deploymentspb.WorkerDeploymentVersion
+		// pollSuccessMatcher is the matcher that handed this task to a poller. finish has it
+		// record poll_success if the dispatch succeeded.
+		pollSuccessMatcher *priTaskMatcher
 
 		// Flow control fields:
 		// After construction, limiters should only be accessed under matcherData lock.
@@ -97,9 +99,6 @@ type (
 		// in between priority levels.
 		effectivePriority priorityKey
 		pollForwarderType pollForwarderType
-		// copy of default priority key from config, so that we can use it from PriorityAndAge
-		// (we can use int8 because we limit to maxPriorityLevels, so this packs better)
-		defaultPriorityKey int8
 	}
 
 	// taskResponse is used to report the result of either a match with a local poller,
@@ -293,7 +292,7 @@ func (task *internalTask) Limiters() []fc.Limiter {
 
 // PriorityAndAge implements fc.fcTask interface.
 func (task *internalTask) PriorityAndAge() (int32, time.Time) {
-	pri := cmp.Or(task.getPriority().GetPriorityKey(), int32(task.defaultPriorityKey))
+	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
 }
@@ -380,10 +379,20 @@ func (task *internalTask) setEvicted() {
 // When a backlog task is being dropped rather than dispatched, use one of the values of
 // dropReason as err; it is carried on the taskResponse and counted in tasks_dropped by the
 // backlog completion callback (reader.completeTask).
+//
+// A successful dispatch (nil err) records poll_success, so each task leaves the backlog exactly
+// once across poll_success and tasks_dropped.
 func (task *internalTask) finish(err error) {
 	if err != nil {
 		task.fcTx.Rollback(context.Background())
 	}
+
+	pollSuccessMatcher := task.pollSuccessMatcher
+	task.pollSuccessMatcher = nil // clear so it's only used once; a re-dispatch sets it again
+	if pollSuccessMatcher != nil && err == nil {
+		pollSuccessMatcher.recordPollSuccess(task)
+	}
+
 	if dr, ok := err.(dropReason); ok {
 		task.finishInternal(taskResponse{dropReason: dr})
 	} else {
@@ -393,17 +402,19 @@ func (task *internalTask) finish(err error) {
 
 // finishForward must be called after forwarding a task.
 func (task *internalTask) finishForward(forwardRes any, forwardErr error) {
-	// Don't recycle for query or nexus since forwardErr isn't a remote "start" error for those
+	// Don't rollback for query or nexus since forwardErr isn't a remote "start" error for those
 	// (they don't have RecordTaskStarted calls), it's a query/nexus error. This doesn't really
 	// matter since we don't apply rate limits there anyway.
 	if forwardErr != nil && !task.isQuery() && !task.isNexus() {
 		task.fcTx.Rollback(context.Background())
 	}
+
 	task.finishInternal(taskResponse{forwarded: true, forwardRes: forwardRes, forwardErr: forwardErr})
 }
 
 func (task *internalTask) finishInternal(res taskResponse) {
 	task.fcTx.Close()
+
 	switch {
 	case task.responseC != nil:
 		task.responseC <- res
