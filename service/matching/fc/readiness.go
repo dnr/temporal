@@ -112,7 +112,12 @@ type (
 	readinessSyncUpdate struct {
 		waiters []fwdMapEntry
 	}
-	deferedNotify []ReadinessCallback
+	notifyEntry struct {
+		cb  ReadinessCallback
+		key LimiterKey
+		num int
+	}
+	deferedNotify []notifyEntry
 
 	// notifyMode controls how ReadinessCallbacks are called after an update.
 	notifyMode int
@@ -235,11 +240,19 @@ func (rs *readinessShard) syncLimiterLocked(limiter limiterState, toNotify *defe
 	// record and remove the ones that we're going to notify
 	woke := len(fEnts) - len(rsu.waiters)
 	rsu.waiters = nil
-	// note: clone slice before iterating over it, removeEdgeLocked may modify slices
-	for _, fEnt := range slices.Clone(fEnts[:woke]) {
-		rs.removeEdgeLocked(limiter, fEnt.cb)
-		toNotify.add(fEnt.cb)
+
+	if woke > 0 {
+		key := limiter.base().limiterKeyAndType()
+		// note: clone slice before iterating over it, removeEdgeLocked may modify slices
+		for _, fEnt := range slices.Clone(fEnts[:woke]) {
+			rs.removeEdgeLocked(limiter, fEnt.cb)
+			// TODO(fc): Using "woke" for num here is over-waking: we're waking that many
+			//  on each waiting partition instead of that many total. This will require some
+			// refactoring to fix, but it's okay for now.
+			toNotify.add(fEnt.cb, key, woke)
+		}
 	}
+
 	rs.updateGCListLocked(limiter)
 }
 
@@ -329,13 +342,13 @@ func (rsu *readinessSyncUpdate) wake(n int) {
 }
 
 func (dn *deferedNotify) notify(mode notifyMode) {
-	cbs := *dn
-	if len(cbs) == 0 {
+	ents := *dn
+	if len(ents) == 0 {
 		return
 	}
 	call := func() {
-		for _, cb := range cbs {
-			cb.OnReady()
+		for _, ent := range ents {
+			ent.cb.OnReady(ent.key, ent.num)
 		}
 	}
 	if mode == notifySync {
@@ -345,8 +358,8 @@ func (dn *deferedNotify) notify(mode notifyMode) {
 	}
 }
 
-func (dn *deferedNotify) add(cb ...ReadinessCallback) {
-	*dn = append(*dn, cb...)
+func (dn *deferedNotify) add(cb ReadinessCallback, key LimiterKey, num int) {
+	*dn = append(*dn, notifyEntry{cb, key, num})
 }
 
 func fwdMapEntryCmp(a, b fwdMapEntry) int {
@@ -402,6 +415,13 @@ func (r *Readiness) elapsedSeconds(now time.Time) int32 {
 
 func (b *limiterStateBase) namespaceID() namespace.ID {
 	return namespace.ID(b.mapKey[:b.namespaceLen])
+}
+
+func (b *limiterStateBase) limiterKeyAndType() LimiterKey {
+	return LimiterKey{
+		Key:  b.limiterKey(),
+		Type: enumsspb.LimiterType(b.limiterType),
+	}
 }
 
 func (b *limiterStateBase) limiterKey() string {

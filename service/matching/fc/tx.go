@@ -143,11 +143,11 @@ func (tx *Tx) LimiterRefs() []*taskqueuespb.LimiterRef {
 // Check checks and consumes local tokens for each limiter.
 // If it's not ready and a callback was passed to NewTx, the callback will be registered to be
 // called when the limiter may be ready. If it is ready, a registered callback will be removed.
-func (tx *Tx) Check() (retErr error) {
+func (tx *Tx) Check() (retBlockedIdx int8, retErr error) {
 	if tx == nil {
-		return nil // no limiters
+		return -1, nil // no limiters
 	} else if tx.closed {
-		return errInvalidTxState
+		return -1, errInvalidTxState
 	}
 	defer func() {
 		if retErr != nil {
@@ -158,14 +158,14 @@ func (tx *Tx) Check() (retErr error) {
 	for i := range tx.limiters {
 		lim := &tx.limiters[i]
 		if lim.state != txStateInit {
-			return errInvalidTxState
+			return -1, errInvalidTxState
 		}
 		if err := lim.check(tx.cb); err != nil {
-			return err
+			return int8(i), err
 		}
 		lim.state = txStateChecked
 	}
-	return nil
+	return -1, nil
 }
 
 // SkipCheck moves all limiters to the checked state without checking or consuming local

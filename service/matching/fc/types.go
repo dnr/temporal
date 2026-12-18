@@ -18,11 +18,16 @@ const (
 	// future: per-task, namespace policy, etc.
 )
 
-// Limiter identifies one flow control limiter attached to a task, with optional configuration.
-// Limiter is implicitly scoped to one namespace by the task that it's attached to.
+// LimiterKey identifies one flow control limiter.
+// LimiterKey is implicitly scoped to one namespace by the task that it's attached to.
+type LimiterKey struct {
+	Key  string
+	Type enumsspb.LimiterType
+}
+
+// Limiter identifies one flow control limiter, as attached to a task, with configuration.
 type Limiter struct {
-	Key    string
-	Type   enumsspb.LimiterType
+	LimiterKey
 	Source LimiterSource
 	// Config is *taskqueuepb.ConcurrencyLimit for LIMITER_TYPE_CONCURRENCY or
 	// *simplelimiter.Params for LIMITER_TYPE_LOCAL_RATE_LIMIT. These are pointers so that
@@ -45,5 +50,5 @@ type fcTask interface {
 // Note: because of how we store callbacks, the concrete type implementing ReadinessCallback
 // _must_ be a pointer type. Currently it's always *matcherData (except in tests).
 type ReadinessCallback interface {
-	OnReady()
+	OnReady(LimiterKey, int)
 }

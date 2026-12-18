@@ -71,6 +71,9 @@ type (
 		// queued is true while this task is in matcherData.tasks. It's a matcher field (see below)
 		// but lives here so it packs into the padding next to redirectedFromBacklog.
 		queued bool
+		// blockedIdx holds the index within limiters of the first limiter that is blocking
+		// this task, or -1 if it's not blocked. This is tracked by matcherData like queued.
+		blockedIdx int8
 		// pollerScalingDecision is assigned when the queue has advice to give to the poller about whether
 		// it should adjust its poller count
 		pollerScalingDecision *taskqueuepb.PollerScalingDecision
@@ -300,6 +303,13 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {
 	task.limiters, err = manager.UpdateLimitersFromConfig(task.limiters, task)
 	return
+}
+
+func (task *internalTask) blockedLimiterKey() (fc.LimiterKey, bool) {
+	if task.blockedIdx >= 0 && int(task.blockedIdx) < len(task.limiters) {
+		return task.limiters[task.blockedIdx].LimiterKey, true
+	}
+	return fc.LimiterKey{}, false
 }
 
 // pollWorkflowTaskQueueResponse returns the poll response for a workflow task that is

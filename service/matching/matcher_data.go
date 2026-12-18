@@ -2,7 +2,6 @@ package matching
 
 import (
 	"context"
-	"math"
 	"sync"
 	"time"
 	"unsafe"
@@ -11,8 +10,10 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/service/matching/fc"
 )
 
 const (
@@ -134,9 +135,12 @@ func (p *pollerList) Remove(poller *waitingPoller) {
 	p.count--
 }
 
+type taskBTreeG = btree.BTreeG[*internalTask]
+
 // taskBTree is a priority-ordered collection of tasks backed by a B-tree.
 type taskBTree struct {
-	tree btree.BTreeG[*internalTask]
+	eligible taskBTreeG
+	blocked  map[fc.LimiterKey]*taskBTreeG
 
 	// ages holds task create time for tasks from merged local backlogs (not forwarded).
 	// note that matcherData may get tasks from multiple versioned backlogs due to
@@ -170,32 +174,99 @@ func taskFairLevel(task *internalTask) fairLevel {
 	return fairLevelFromAllocatedTask(task.event.AllocatedTaskInfo)
 }
 
+func newTaskBTreeG(degree int) *taskBTreeG {
+	// NoLocks: matcherData does its own synchronization via matcherData.lock.
+	return btree.NewBTreeGOptions(taskBTreeLess, btree.Options{
+		Degree:  degree,
+		NoLocks: true,
+	})
+}
+
 func newTaskBTree() taskBTree {
 	return taskBTree{
-		// NoLocks: matcherData does its own synchronization via matcherData.lock.
-		tree: *btree.NewBTreeGOptions(taskBTreeLess, btree.Options{NoLocks: true}),
-		ages: newBacklogAgeTracker(),
+		eligible: *newTaskBTreeG(32),
+		blocked:  make(map[fc.LimiterKey]*taskBTreeG),
+		ages:     newBacklogAgeTracker(),
 	}
+}
+
+func (b *taskBTree) TotalLen() int {
+	total := b.eligible.Len()
+	for _, tree := range b.blocked {
+		total += tree.Len()
+	}
+	return total
 }
 
 func (b *taskBTree) Add(task *internalTask) {
 	task.queued = true
-	b.tree.Set(task)
+	task.blockedIdx = -1
+	b.eligible.Set(task)
 	if task.source == enumsspb.TASK_SOURCE_DB_BACKLOG && task.forwardInfo == nil {
 		b.ages.record(task.event.Data.CreateTime, 1)
 	}
 }
 
 func (b *taskBTree) Remove(task *internalTask) {
-	b.tree.Delete(task)
+	if !task.queued {
+		return
+	}
+	if key, ok := task.blockedLimiterKey(); ok {
+		tree := b.blocked[key]
+		tree.Delete(task)
+		if tree.Len() == 0 {
+			delete(b.blocked, key)
+		}
+	} else {
+		b.eligible.Delete(task)
+	}
 	task.queued = false
 	if task.source == enumsspb.TASK_SOURCE_DB_BACKLOG && task.forwardInfo == nil {
 		b.ages.record(task.event.Data.CreateTime, -1)
 	}
 }
 
-func (b *taskBTree) Len() int {
-	return b.tree.Len()
+// Only call this while inside b.eligible.DeleteAscend!
+func (b *taskBTree) moveToBlockedInScan(task *internalTask, idx int8) btree.Action {
+	key := task.limiters[idx].LimiterKey
+	tree, ok := b.blocked[key]
+	if !ok {
+		tree = newTaskBTreeG(16)
+		b.blocked[key] = tree
+	}
+	task.blockedIdx = idx
+	tree.Set(task)
+	return btree.Delete
+}
+
+func (b *taskBTree) unblock(key fc.LimiterKey, num int) {
+	tree := b.blocked[key]
+	if tree == nil {
+		return
+	}
+	for range num {
+		task, ok := tree.PopMin()
+		if !ok {
+			break
+		}
+		task.blockedIdx = -1
+		b.eligible.Set(task)
+	}
+	if tree.Len() == 0 {
+		delete(b.blocked, key)
+	}
+}
+
+func (b *taskBTree) unblockAll() {
+	for _, tree := range b.blocked {
+		tree.Scan(func(task *internalTask) bool {
+			task.blockedIdx = -1
+			b.eligible.Set(task)
+			return true
+		})
+		tree.Clear()
+	}
+	clear(b.blocked)
 }
 
 // ForEachTask calls pred on each non-forwarder task. If pred returns true, calls post
@@ -203,18 +274,16 @@ func (b *taskBTree) Len() int {
 func (b *taskBTree) ForEachTask(pred func(*internalTask) bool, post func(*internalTask)) {
 	// Collect first, then delete: we must not mutate the tree mid-iteration.
 	var toRemove []*internalTask
-	b.tree.Scan(func(task *internalTask) bool {
+	// FIXME: rewrite using DeleteAscend?
+	// FIXME: do for blocked too
+	b.eligible.Scan(func(task *internalTask) bool {
 		if !task.isPollForwarder() && pred(task) {
 			toRemove = append(toRemove, task)
 		}
 		return true
 	})
 	for _, task := range toRemove {
-		b.tree.Delete(task)
-		task.queued = false
-		if task.source == enumsspb.TASK_SOURCE_DB_BACKLOG && task.forwardInfo == nil {
-			b.ages.record(task.event.Data.CreateTime, -1)
-		}
+		b.Remove(task)
 		post(task)
 	}
 }
@@ -410,14 +479,21 @@ func (d *matcherData) MatchTaskImmediately(task *internalTask) syncMatchOutcome 
 
 	task.initMatch(d)
 	_ = task.updateLimitersFromConfig(d.fcManager)
+
 	d.tasks.Add(task)
-	outcome := d.findAndWakeMatches()
+	defer d.tasks.Remove(task)
+
+	d.findAndWakeMatches()
 	// don't wait, check if match() picked this one already
 	if task.matchResult != nil {
 		return syncMatchSuccess
 	}
-	d.tasks.Remove(task)
-	return outcome
+
+	// not matched, figure out what it was blocked by
+	if key, ok := task.blockedLimiterKey(); ok {
+		return limiterTypeToSyncMatchOutcome(key.Type)
+	}
+	return syncMatchNoPoller
 }
 
 func (d *matcherData) MatchPollerImmediately(poller *waitingPoller) *matchResult {
@@ -449,14 +525,18 @@ func (d *matcherData) RefreshLimiters() {
 	}
 
 	wholeQueueLimit := d.fcManager.rateLimitManager.GetWholeQueueLimit()
-	d.tasks.tree.Scan(func(task *internalTask) bool {
-		if !task.isPollForwarder() {
-			task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
-		}
-		return true
-	})
+	d.tasks.ForEachTask(
+		func(task *internalTask) bool {
+			if !task.isPollForwarder() {
+				task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
+			}
+			return false
+		},
+		func(task *internalTask) {},
+	)
 	// Rebuild readiness registrations as matching rechecks the updated limiters.
 	d.fcManager.CancelAllCallbacks(d)
+	d.tasks.unblockAll()
 	d.findAndWakeMatches()
 }
 
@@ -464,7 +544,7 @@ func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalT
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
-	reprocess := make([]*internalTask, 0, d.tasks.Len())
+	reprocess := make([]*internalTask, 0, d.tasks.TotalLen())
 	d.tasks.ForEachTask(
 		pred,
 		func(task *internalTask) {
@@ -485,21 +565,16 @@ func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalT
 func (d *matcherData) findMatch(allowForwarding bool) (
 	matchedTask *internalTask,
 	matchedPoller *waitingPoller,
-	blockedBy syncMatchOutcome,
 ) {
-	// default if no potential matches
-	blockedBy = syncMatchNoPoller
-
-	// TODO(fc): optimize this with different data structures
-	ignorePriorityBelow := priorityKey(math.MinInt32)
-	d.tasks.tree.Scan(func(task *internalTask) bool {
-		if task.effectivePriority < ignorePriorityBelow {
-			return true
-		}
+	pivot, ok := d.tasks.eligible.Min()
+	if !ok {
+		return
+	}
+	d.tasks.eligible.DeleteAscend(pivot, func(task *internalTask) btree.Action {
 		// disallow normal poll forwarding when allowForwarding is false, but allow the
 		// "priority backlog poll forwarders".
 		if !allowForwarding && task.pollForwarderType == parentPollForwarder {
-			return true
+			return btree.Keep
 		}
 
 		var poller *waitingPoller
@@ -538,7 +613,7 @@ func (d *matcherData) findMatch(allowForwarding bool) (
 		}
 		if poller == nil {
 			// no compatible poller for this task; keep scanning later tasks
-			return true
+			return btree.Keep
 		}
 
 		// We have a possible match, check limiters. Note that fcManager.TaskReady sets
@@ -551,20 +626,18 @@ func (d *matcherData) findMatch(allowForwarding bool) (
 			// dispatch the task. Note that parentTaskForwarder is not exempt: forwarded tasks
 			// are checked here, on the partition that forwards them.
 			task.fcTx = nil
-		} else if blockErr := d.fcManager.TaskReady(task, d); blockErr != nil {
-			// set blockedBy to first blocked reason
-			if blockedBy == syncMatchNoPoller {
-				blockedBy = limiterErrorToSyncMatchOutcome(blockErr)
-			}
-			// ignore rest of this priority level, but allow lower priority.
-			// TODO(fc): after per-task priority, remove this and allow any.
-			ignorePriorityBelow = task.effectivePriority + 1
-			return true
+		} else if blockedIdx, blockErr := d.fcManager.TaskReady(task, d); blockedIdx >= 0 && int(blockedIdx) < len(task.limiters) {
+			// blocked by flow control; continue scanning later tasks
+			return d.tasks.moveToBlockedInScan(task, blockedIdx)
+		} else if blockErr != nil {
+			// internal tx state error: leave task here to try again
+			d.logger.Warn("internal fc error", tag.Error(blockErr))
+			return btree.Keep
 		}
 
 		// no limiters apply, we can match
-		matchedTask, matchedPoller, blockedBy = task, poller, syncMatchSuccess
-		return false
+		matchedTask, matchedPoller = task, poller
+		return btree.Stop
 	})
 
 	return
@@ -599,7 +672,7 @@ func (d *matcherData) allowForwarding() (allowForwarding bool) {
 		return true
 	}
 	delayToForwardingAllowed := d.config.MaxWaitForPollerBeforeFwd() - time.Since(d.lastPoller)
-	d.reconsiderForwardTimer.set(d.timeSource, d.OnReady, delayToForwardingAllowed)
+	d.reconsiderForwardTimer.set(d.timeSource, d.reconsiderForward, delayToForwardingAllowed)
 	return delayToForwardingAllowed <= 0
 }
 
@@ -607,17 +680,19 @@ func (d *matcherData) allowForwarding() (allowForwarding bool) {
 // After matching as many as possible, it returns a possible reason why the next match didn't
 // happen.
 // call with lock held
-func (d *matcherData) findAndWakeMatches() syncMatchOutcome {
+func (d *matcherData) findAndWakeMatches() {
 	allowForwarding := d.canForward && d.allowForwarding()
 
 	for {
 		// find one match. findMatch does not return matches that are blocked by flow control.
-		task, poller, blockedBy := d.findMatch(allowForwarding)
+		task, poller := d.findMatch(allowForwarding)
 		if task == nil || poller == nil {
-			if blockedBy != syncMatchNoPoller {
-				d.onBlocked(blockedBy)
-			}
-			return blockedBy
+			// FIXME: figure out how to call onBlocked here.. do we need to look at blocked
+			// lists?
+			// if blockedBy != syncMatchNoPoller {
+			// 	d.onBlocked(blockedBy)
+			// }
+			return
 		}
 
 		// ready to signal match
@@ -638,13 +713,18 @@ func (d *matcherData) findAndWakeMatches() syncMatchOutcome {
 }
 
 // called from flow control; implements fc.ReadinessCallback
-func (d *matcherData) OnReady() {
+func (d *matcherData) OnReady(key fc.LimiterKey, num int) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if d.stopped {
 		return
 	}
+	d.tasks.unblock(key, num)
 	d.findAndWakeMatches()
+}
+
+func (d *matcherData) reconsiderForward() {
+	d.OnReady(fc.LimiterKey{}, 0)
 }
 
 func (d *matcherData) FinishMatchAfterPollForward(poller *waitingPoller, task *internalTask) {

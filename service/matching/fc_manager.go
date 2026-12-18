@@ -62,23 +62,24 @@ func newFCManager(
 // callback when it may be ready. On success, a flow control transaction will be registered on
 // task.fcTx, it should eventually be Closed. Before dispatching the task the rest of the flow
 // control protocol should be followed (see fc.Readiness.NewTx).
-func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
+func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) (int8, error) {
 	tx := m.readiness.NewTx(m.nsID, task, cb)
 
 	var err error
+	blockedIdx := int8(-1)
 	if task.isForwarded() {
 		// The partition that forwarded this task already did Check, so we shouldn't Check
 		// again here. If we successfully match it, we Reserve and Commit here, and pass hints
 		// back to the forwarding partition.
 		err = tx.SkipCheck()
 	} else {
-		err = tx.Check()
+		blockedIdx, err = tx.Check()
 	}
 	if err != nil {
 		tx = nil // avoid holding reference to closed tx and limiter state
 	}
 	task.fcTx = tx // attach to task so we can use it in matching engine
-	return err
+	return blockedIdx, err
 }
 
 func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
@@ -112,7 +113,7 @@ func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int3
 	granted := int32(0)
 	for ; granted < requested; granted++ {
 		tx := m.readiness.NewTx(m.nsID, task, nil)
-		if err := tx.Check(); err != nil {
+		if _, err := tx.Check(); err != nil {
 			break
 		}
 		tx.Close()
@@ -246,11 +247,11 @@ func isFlowControlBlocked(err error) bool {
 	return ok
 }
 
-func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
-	switch {
-	case errors.Is(err, fc.ErrConcurrencyBlocked):
+func limiterTypeToSyncMatchOutcome(tp enumsspb.LimiterType) syncMatchOutcome {
+	switch tp {
+	case enumsspb.LIMITER_TYPE_CONCURRENCY:
 		return syncMatchConcurrencyLimited
-	case errors.Is(err, fc.ErrLocalLimiterBlocked):
+	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
 		return syncMatchRateLimited
 	default:
 		return syncMatchUnspecified
