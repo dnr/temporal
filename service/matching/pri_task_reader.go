@@ -139,6 +139,8 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 		}
 	}
 
+	tr.bestEffortDelete(task.event.TaskId)
+
 	tr.lock.Lock()
 	defer tr.lock.Unlock()
 
@@ -243,35 +245,38 @@ func (tr *priTaskReader) getTaskBatch(ctx context.Context) (getTasksBatchRespons
 	}, nil // caller will update readLevel when no task grabbed
 }
 
+func (tr *priTaskReader) shouldDropTaskOnRead(t *persistencespb.AllocatedTaskInfo) bool {
+	if IsTaskExpired(t) {
+		// task expired when we read it
+		recordDroppedTask(tr.backlogMgr.metricsHandler, dropReasonExpiredRead)
+		return true
+	}
+
+	// We may race to read tasks with signalNewTasks. If it wins, we may end up seeing
+	// tasks twice. In that case, we should just ignore them. If we win (based on
+	// readLevel), signalNewTasks will give up and signal us.
+	//
+	// It's even possible for a task from signalNewTasks to be acked, and the ack level
+	// advanced, before we see it here. This would show up as a task below the ack level.
+	if t.TaskId <= tr.ackLevel {
+		tr.throttledLogger.Info("ignoring already-acked task read from persistence",
+			tag.TaskID(t.TaskId),
+			tag.Any("ack-level", tr.ackLevel))
+		return true
+	}
+
+	// If it was added to outstandingTasks but the ack level has not advaned over it,
+	// it would show up here.
+	_, found := tr.outstandingTasks.Get(t.TaskId)
+	return found
+}
+
 func (tr *priTaskReader) processTaskBatch(tasks []*persistencespb.AllocatedTaskInfo) {
 	tr.lock.Lock()
 
 	tasks = slices.DeleteFunc(tasks, func(t *persistencespb.AllocatedTaskInfo) bool {
 		tr.readLevel = max(tr.readLevel, t.TaskId)
-
-		if IsTaskExpired(t) {
-			// task expired when we read it
-			recordDroppedTask(tr.backlogMgr.metricsHandler, dropReasonExpiredRead)
-			return true
-		}
-
-		// We may race to read tasks with signalNewTasks. If it wins, we may end up seeing
-		// tasks twice. In that case, we should just ignore them. If we win (based on
-		// readLevel), signalNewTasks will give up and signal us.
-		//
-		// It's even possible for a task from signalNewTasks to be acked, and the ack level
-		// advanced, before we see it here. This would show up as a task below the ack level.
-		if t.TaskId <= tr.ackLevel {
-			tr.throttledLogger.Info("ignoring already-acked task read from persistence",
-				tag.TaskID(t.TaskId),
-				tag.Any("ack-level", tr.ackLevel))
-			return true
-		}
-
-		// If it was added to outstandingTasks but the ack level has not advaned over it,
-		// it would show up here.
-		_, found := tr.outstandingTasks.Get(t.TaskId)
-		return found
+		return tr.shouldDropTaskOnRead(t)
 	})
 
 	tr.recordNewTasksLocked(tasks)
@@ -455,6 +460,60 @@ func (tr *priTaskReader) backoffSignal(duration time.Duration) {
 			tr.backoffTimer = nil
 		})
 	}
+}
+
+// discovery
+
+var errNotDiscovery = serviceerror.NewUnimplemented("not discovery task store")
+
+func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error {
+	ctx := tr.backlogMgr.tqCtx // FIXME: add iotimeout
+	db := tr.backlogMgr.db     // FIXME: move into db
+	dtm, ok := db.store.(persistence.DiscoveryTaskManager)
+	if !ok {
+		return errNotDiscovery
+	}
+
+	req := persistence.SearchTasksRequest{
+		NamespaceID: db.queue.NamespaceId(),
+		TaskQueue:   db.queue.PersistenceName(),
+		TaskType:    db.queue.TaskType(),
+		Subqueue:    int(tr.subqueue),
+		PageSize:    100,
+		Query:       query,
+	}
+	res, err := dtm.Search(ctx, &req)
+	if err != nil {
+		return err
+	}
+
+	// these tasks do not interact with read level so do not use processTaskBatch
+	// FIXME: should we mark them as non-head tasks here?
+	tasks := res.Tasks
+
+	tr.lock.Lock()
+	tasks = slices.DeleteFunc(tasks, tr.shouldDropTaskOnRead)
+	tr.recordNewTasksLocked(tasks)
+	tr.lock.Unlock()
+
+	tr.addNewTasks(tasks)
+	return nil
+}
+
+func (tr *priTaskReader) bestEffortDelete(taskID int64) {
+	ctx := tr.backlogMgr.tqCtx
+	db := tr.backlogMgr.db // FIXME: move into db
+	dtm, ok := db.store.(persistence.DiscoveryTaskManager)
+	if !ok {
+		return
+	}
+	dtm.BestEffortDeleteTask(ctx, &persistence.BestEffortDeleteTaskRequest{
+		NamespaceID: db.queue.NamespaceId(),
+		TaskQueue:   db.queue.PersistenceName(),
+		TaskType:    db.queue.TaskType(),
+		Subqueue:    int(tr.subqueue),
+		TaskID:      taskID,
+	})
 }
 
 // ack manager
