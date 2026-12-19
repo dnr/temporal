@@ -220,6 +220,10 @@ func (b *taskBTree) Remove(task *internalTask) {
 	} else {
 		b.eligible.Delete(task)
 	}
+	b.removeBookkeeping(task)
+}
+
+func (b *taskBTree) removeBookkeeping(task *internalTask) {
 	task.queued = false
 	if task.source == enumsspb.TASK_SOURCE_DB_BACKLOG && task.forwardInfo == nil {
 		b.ages.record(task.event.Data.CreateTime, -1)
@@ -272,19 +276,27 @@ func (b *taskBTree) unblockAll() {
 // ForEachTask calls pred on each non-forwarder task. If pred returns true, calls post
 // and removes the task. pred and post must not call back into taskBTree.
 func (b *taskBTree) ForEachTask(pred func(*internalTask) bool, post func(*internalTask)) {
-	// Collect first, then delete: we must not mutate the tree mid-iteration.
-	var toRemove []*internalTask
-	// FIXME: rewrite using DeleteAscend?
-	// FIXME: do for blocked too
-	b.eligible.Scan(func(task *internalTask) bool {
-		if !task.isPollForwarder() && pred(task) {
-			toRemove = append(toRemove, task)
+	forTree := func(tree *taskBTreeG) {
+		pivot, ok := tree.Min()
+		if !ok {
+			return
 		}
-		return true
-	})
-	for _, task := range toRemove {
-		b.Remove(task)
-		post(task)
+		tree.DeleteAscend(pivot, func(task *internalTask) btree.Action {
+			if task.isPollForwarder() || !pred(task) {
+				return btree.Keep
+			}
+			b.removeBookkeeping(task)
+			post(task)
+			return btree.Delete
+		})
+	}
+
+	forTree(&b.eligible)
+	for key, tree := range b.blocked {
+		forTree(tree)
+		if tree.Len() == 0 {
+			delete(b.blocked, key)
+		}
 	}
 }
 
@@ -524,19 +536,19 @@ func (d *matcherData) RefreshLimiters() {
 		return
 	}
 
-	wholeQueueLimit := d.fcManager.rateLimitManager.GetWholeQueueLimit()
-	d.tasks.ForEachTask(
-		func(task *internalTask) bool {
-			if !task.isPollForwarder() {
-				task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
-			}
-			return false
-		},
-		func(task *internalTask) {},
-	)
-	// Rebuild readiness registrations as matching rechecks the updated limiters.
-	d.fcManager.CancelAllCallbacks(d)
+	// Move all tasks back to eligible first
 	d.tasks.unblockAll()
+	// Reset flow control state
+	d.fcManager.CancelAllCallbacks(d)
+	// Refresh limiters for all tasks
+	wholeQueueLimit := d.fcManager.rateLimitManager.GetWholeQueueLimit()
+	d.tasks.eligible.Scan(func(task *internalTask) bool {
+		if !task.isPollForwarder() {
+			task.limiters = d.fcManager.updateLocalRateLimiter(task.limiters, wholeQueueLimit)
+		}
+		return true
+	})
+	// Rebuild flow control state
 	d.findAndWakeMatches()
 }
 
