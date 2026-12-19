@@ -112,7 +112,6 @@ func newPriTaskMatcher(
 	logger log.Logger,
 	metricsHandler metrics.Handler,
 	fcManager *fcManager,
-	onBlocked func(syncMatchOutcome),
 	markAlive func(),
 	exclusiveWorkerWorkflowID func() string,
 	assignExclusiveWorker func(workflowID string) error,
@@ -125,7 +124,6 @@ func newPriTaskMatcher(
 			clock.NewRealTimeSource(),
 			fwdr != nil,
 			fcManager,
-			onBlocked,
 		),
 		tqCtx:                     tqCtx,
 		logger:                    logger,
@@ -769,6 +767,11 @@ func (tm *priTaskMatcher) finishSingleSessionAcquisition() {
 // Returns errNoTasks when context deadline is exceeded
 func (tm *priTaskMatcher) PollForQuery(ctx context.Context, pollMetadata *pollMetadata) (*internalTask, error) {
 	return tm.poll(ctx, pollMetadata, true)
+}
+
+// BlockedStats returns counts of tasks currently blocked by flow control.
+func (tm *priTaskMatcher) BlockedStats() blockedStats {
+	return tm.data.BlockedStats()
 }
 
 func (tm *priTaskMatcher) ReprocessAllTasks() {

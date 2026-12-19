@@ -102,9 +102,6 @@ type (
 		tasksDispatched map[priorityKey]*taskTracker
 		// tasksSyncMatched tracks sync matches for internal poller scaling decisions.
 		tasksSyncMatched map[priorityKey]*taskTracker
-		// These track flow control events in a sliding window for stats reporting.
-		tasksRateLimited        *taskTracker
-		tasksConcurrencyLimited *taskTracker
 	}
 )
 
@@ -161,8 +158,6 @@ func newPhysicalTaskQueueManager(
 		tasksAdded:               make(map[priorityKey]*taskTracker),
 		tasksDispatched:          make(map[priorityKey]*taskTracker),
 		tasksSyncMatched:         make(map[priorityKey]*taskTracker),
-		tasksRateLimited:         e.newTaskTracker(),
-		tasksConcurrencyLimited:  e.newTaskTracker(),
 		pollerScalingRateLimiter: quotas.NewDefaultOutgoingRateLimiter(pollerScalingRateLimitFn),
 		deploymentRegistrationCh: make(chan struct{}, 1),
 	}
@@ -237,7 +232,6 @@ func newPhysicalTaskQueueManager(
 		pqMgr.logger,
 		taggedMetricsHandler,
 		partitionMgr.fcManager,
-		pqMgr.onBlocked,
 		pqMgr.MarkAlive,
 		pqMgr.ExclusiveWorkerWorkflowID,
 		pqMgr.AssignExclusiveWorker,
@@ -529,20 +523,6 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 	c.liveness.markAlive()
 }
 
-// onBlocked records a rate-limit event.
-func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
-	c.taskTrackerLock.Lock()
-	defer c.taskTrackerLock.Unlock()
-
-	switch reason {
-	case syncMatchRateLimited:
-		c.tasksRateLimited.inc(1)
-	case syncMatchConcurrencyLimited:
-		c.tasksConcurrencyLimited.inc(1)
-	default:
-	}
-}
-
 func (c *physicalTaskQueueManagerImpl) AddSpooledTask(task *internalTask) error {
 	return c.partitionMgr.AddSpooledTask(c.tqCtx, task, c.queue)
 }
@@ -649,10 +629,11 @@ func (c *physicalTaskQueueManagerImpl) GetStatsByPriority(includeRates bool) map
 		for pri, tt := range c.tasksDispatched {
 			util.GetOrSetNew(stats, int32(pri)).TasksDispatchRate = tt.rate()
 		}
-		rateLimitingActive := c.tasksRateLimited.rate() > 0
-		concurrencyLimitingActive := c.tasksConcurrencyLimited.rate() > 0
 		c.taskTrackerLock.Unlock()
 
+		blocked := c.matcher.BlockedStats()
+		rateLimitingActive := blocked.rateLimited > 0
+		concurrencyLimitingActive := blocked.concurrencyLimited > 0
 		for _, s := range stats {
 			s.RateLimitingActive = rateLimitingActive
 			// TODO(fc): add back after this is in api:

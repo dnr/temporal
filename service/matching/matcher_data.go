@@ -273,6 +273,26 @@ func (b *taskBTree) unblockAll() {
 	clear(b.blocked)
 }
 
+// blockedStats counts tasks currently set aside because a flow control limiter blocked them.
+type blockedStats struct {
+	rateLimited        int
+	concurrencyLimited int
+}
+
+// BlockedStats returns counts of blocked tasks by the type of limiter that blocked them.
+func (b *taskBTree) BlockedStats() (stats blockedStats) {
+	for key, tree := range b.blocked {
+		switch key.Type {
+		case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
+			stats.rateLimited += tree.Len()
+		case enumsspb.LIMITER_TYPE_CONCURRENCY:
+			stats.concurrencyLimited += tree.Len()
+		default:
+		}
+	}
+	return stats
+}
+
 // ForEachTask calls pred on each non-forwarder task. If pred returns true, calls post
 // and removes the task. pred and post must not call back into taskBTree.
 func (b *taskBTree) ForEachTask(pred func(*internalTask) bool, post func(*internalTask)) {
@@ -306,8 +326,6 @@ type matcherData struct {
 	timeSource clock.TimeSource
 	canForward bool
 	fcManager  *fcManager
-	// onBlocked is called when a dispatch is blocked by flow control
-	onBlocked func(syncMatchOutcome)
 
 	lock sync.Mutex // covers everything below, and all fields in any waitableMatchResult
 
@@ -323,15 +341,13 @@ type matcherData struct {
 	stopped bool // if true, reject new tasks
 }
 
-// newMatcherData creates a new matcherData. onBlocked is called when a dispatch
-// is blocked by a rate or concurrency limit.
+// newMatcherData creates a new matcherData.
 func newMatcherData(
 	config *taskQueueConfig,
 	logger log.Logger,
 	timeSource clock.TimeSource,
 	canForward bool,
 	fcManager *fcManager,
-	onBlocked func(syncMatchOutcome),
 ) matcherData {
 	return matcherData{
 		config:     config,
@@ -339,7 +355,6 @@ func newMatcherData(
 		timeSource: timeSource,
 		canForward: canForward,
 		fcManager:  fcManager,
-		onBlocked:  onBlocked,
 		pollers:    pollerList{logger: logger},
 		tasks:      newTaskBTree(),
 	}
@@ -552,6 +567,12 @@ func (d *matcherData) RefreshLimiters() {
 	d.findAndWakeMatches()
 }
 
+func (d *matcherData) BlockedStats() blockedStats {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	return d.tasks.BlockedStats()
+}
+
 func (d *matcherData) ReprocessTasks(pred func(*internalTask) bool) []*internalTask {
 	d.lock.Lock()
 	defer d.lock.Unlock()
@@ -699,11 +720,6 @@ func (d *matcherData) findAndWakeMatches() {
 		// find one match. findMatch does not return matches that are blocked by flow control.
 		task, poller := d.findMatch(allowForwarding)
 		if task == nil || poller == nil {
-			// FIXME: figure out how to call onBlocked here.. do we need to look at blocked
-			// lists?
-			// if blockedBy != syncMatchNoPoller {
-			// 	d.onBlocked(blockedBy)
-			// }
 			return
 		}
 
