@@ -464,16 +464,9 @@ func (tr *priTaskReader) backoffSignal(duration time.Duration) {
 
 // discovery
 
-var errNotDiscovery = serviceerror.NewUnimplemented("not discovery task store")
-
 func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error {
 	ctx := tr.backlogMgr.tqCtx // FIXME: add iotimeout
 	db := tr.backlogMgr.db     // FIXME: move into db
-	dtm, ok := db.store.(persistence.DiscoveryTaskManager)
-	if !ok {
-		return errNotDiscovery
-	}
-
 	req := persistence.SearchTasksRequest{
 		NamespaceID: db.queue.NamespaceId(),
 		TaskQueue:   db.queue.PersistenceName(),
@@ -482,7 +475,7 @@ func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error
 		PageSize:    100,
 		Query:       query,
 	}
-	res, err := dtm.Search(ctx, &req)
+	res, err := db.store.Search(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -503,11 +496,7 @@ func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error
 func (tr *priTaskReader) bestEffortDelete(taskID int64) {
 	ctx := tr.backlogMgr.tqCtx
 	db := tr.backlogMgr.db // FIXME: move into db
-	dtm, ok := db.store.(persistence.DiscoveryTaskManager)
-	if !ok {
-		return
-	}
-	dtm.BestEffortDeleteTask(ctx, &persistence.BestEffortDeleteTaskRequest{
+	db.store.BestEffortDeleteTask(ctx, &persistence.BestEffortDeleteTaskRequest{
 		NamespaceID: db.queue.NamespaceId(),
 		TaskQueue:   db.queue.PersistenceName(),
 		TaskType:    db.queue.TaskType(),

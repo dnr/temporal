@@ -787,6 +787,22 @@ func (p *taskRetryablePersistenceClient) CountTaskQueuesByBuildId(ctx context.Co
 	return response, err
 }
 
+func (p *taskRetryablePersistenceClient) BestEffortDeleteTask(ctx context.Context, request *BestEffortDeleteTaskRequest) {
+	p.persistence.BestEffortDeleteTask(ctx, request)
+}
+
+func (p *taskRetryablePersistenceClient) Search(ctx context.Context, request *SearchTasksRequest) (*SearchTasksResponse, error) {
+	var response *SearchTasksResponse
+	op := func(ctx context.Context) error {
+		var err error
+		response, err = p.persistence.Search(ctx, request)
+		return err
+	}
+
+	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+	return response, err
+}
+
 func (p *taskRetryablePersistenceClient) Close() {
 	p.persistence.Close()
 }

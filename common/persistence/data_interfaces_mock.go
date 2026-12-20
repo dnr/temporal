@@ -645,6 +645,18 @@ func (m *MockTaskManager) EXPECT() *MockTaskManagerMockRecorder {
 	return m.recorder
 }
 
+// BestEffortDeleteTask mocks base method.
+func (m *MockTaskManager) BestEffortDeleteTask(ctx context.Context, request *BestEffortDeleteTaskRequest) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "BestEffortDeleteTask", ctx, request)
+}
+
+// BestEffortDeleteTask indicates an expected call of BestEffortDeleteTask.
+func (mr *MockTaskManagerMockRecorder) BestEffortDeleteTask(ctx, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BestEffortDeleteTask", reflect.TypeOf((*MockTaskManager)(nil).BestEffortDeleteTask), ctx, request)
+}
+
 // Close mocks base method.
 func (m *MockTaskManager) Close() {
 	m.ctrl.T.Helper()
@@ -833,6 +845,21 @@ func (m *MockTaskManager) ListTaskQueueUserDataEntries(ctx context.Context, requ
 func (mr *MockTaskManagerMockRecorder) ListTaskQueueUserDataEntries(ctx, request any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTaskQueueUserDataEntries", reflect.TypeOf((*MockTaskManager)(nil).ListTaskQueueUserDataEntries), ctx, request)
+}
+
+// Search mocks base method.
+func (m *MockTaskManager) Search(ctx context.Context, request *SearchTasksRequest) (*SearchTasksResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Search", ctx, request)
+	ret0, _ := ret[0].(*SearchTasksResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Search indicates an expected call of Search.
+func (mr *MockTaskManagerMockRecorder) Search(ctx, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Search", reflect.TypeOf((*MockTaskManager)(nil).Search), ctx, request)
 }
 
 // UpdateTaskQueue mocks base method.

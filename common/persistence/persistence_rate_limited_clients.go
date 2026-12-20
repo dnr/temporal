@@ -636,6 +636,17 @@ func (p taskRateLimitedPersistenceClient) CountTaskQueuesByBuildId(ctx context.C
 	return p.persistence.CountTaskQueuesByBuildId(ctx, request)
 }
 
+func (p *taskRateLimitedPersistenceClient) BestEffortDeleteTask(ctx context.Context, request *BestEffortDeleteTaskRequest) {
+	p.persistence.BestEffortDeleteTask(ctx, request)
+}
+
+func (p *taskRateLimitedPersistenceClient) Search(ctx context.Context, request *SearchTasksRequest) (*SearchTasksResponse, error) {
+	if err := allow(ctx, "SearchTasks", CallerSegmentMissing, p.systemRateLimiter, p.namespaceRateLimiter, p.shardRateLimiter); err != nil {
+		return nil, err
+	}
+	return p.persistence.Search(ctx, request)
+}
+
 func (p *taskRateLimitedPersistenceClient) Close() {
 	p.persistence.Close()
 }

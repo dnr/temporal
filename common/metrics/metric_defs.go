@@ -254,6 +254,8 @@ const (
 	PersistenceGetTaskQueuesByBuildIdScope = "GetTaskQueuesByBuildId"
 	// PersistenceCountTaskQueuesByBuildIdScope is the metric scope for persistence.TaskManager.CountTaskQueuesByBuildId API
 	PersistenceCountTaskQueuesByBuildIdScope = "CountTaskQueuesByBuildId"
+	// PersistenceSearchTasksScope is the metric scope for persistence.TaskManager.Search API
+	PersistenceSearchTasksScope = "SearchTasks"
 	// PersistenceInitializeSystemNamespaceScope tracks InitializeSystemNamespaceScope calls made by service to persistence layer
 	PersistenceInitializeSystemNamespaceScope = "InitializeSystemNamespace"
 	// PersistenceCreateNamespaceScope tracks CreateNamespace calls made by service to persistence layer

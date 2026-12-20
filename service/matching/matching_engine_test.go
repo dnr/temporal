@@ -6246,6 +6246,12 @@ func (m *testTaskManager) String() string {
 	return out.String()
 }
 
+func (m *testTaskManager) BestEffortDeleteTask(context.Context, *persistence.BestEffortDeleteTaskRequest) {}
+
+func (m *testTaskManager) Search(context.Context, *persistence.SearchTasksRequest) (*persistence.SearchTasksResponse, error) {
+	return nil, serviceerror.NewUnimplemented("not implemented")
+}
+
 // GetTaskQueueData implements persistence.TaskManager
 func (m *testTaskManager) GetTaskQueueUserData(_ context.Context, request *persistence.GetTaskQueueUserDataRequest) (*persistence.GetTaskQueueUserDataResponse, error) {
 	if m.fairness {

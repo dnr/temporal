@@ -1244,6 +1244,15 @@ type (
 		ListTaskQueueUserDataEntries(ctx context.Context, request *ListTaskQueueUserDataEntriesRequest) (*ListTaskQueueUserDataEntriesResponse, error)
 		GetTaskQueuesByBuildId(ctx context.Context, request *GetTaskQueuesByBuildIdRequest) ([]string, error)
 		CountTaskQueuesByBuildId(ctx context.Context, request *CountTaskQueuesByBuildIdRequest) (int, error)
+
+		// Task discovery methods: only supported if the TaskStore implements DiscoveryTaskStore.
+		// Otherwise Search returns Unimplemented and BestEffortDeleteTask is a no-op.
+
+		// If possible, cheaply mark task as deleted. This should not block or do io, only
+		// modify memory and flush asynchronously.
+		BestEffortDeleteTask(ctx context.Context, request *BestEffortDeleteTaskRequest)
+		// Search for tasks.
+		Search(ctx context.Context, request *SearchTasksRequest) (*SearchTasksResponse, error)
 	}
 	FairTaskManager TaskManager
 

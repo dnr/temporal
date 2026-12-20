@@ -18,8 +18,9 @@ import (
 const SubqueueZero = 0
 
 type taskManagerImpl struct {
-	taskStore  TaskStore
-	serializer serialization.Serializer
+	taskStore      TaskStore
+	discoveryStore DiscoveryTaskStore // nil if taskStore doesn't implement it
+	serializer     serialization.Serializer
 }
 
 // NewTaskManager creates a new instance of TaskManager
@@ -27,9 +28,11 @@ func NewTaskManager(
 	store TaskStore,
 	serializer serialization.Serializer,
 ) TaskManager {
+	discoveryStore, _ := store.(DiscoveryTaskStore)
 	return &taskManagerImpl{
-		taskStore:  store,
-		serializer: serializer,
+		taskStore:      store,
+		discoveryStore: discoveryStore,
+		serializer:     serializer,
 	}
 }
 

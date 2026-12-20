@@ -770,6 +770,21 @@ func (p *taskPersistenceClient) CountTaskQueuesByBuildId(ctx context.Context, re
 	return p.persistence.CountTaskQueuesByBuildId(ctx, request)
 }
 
+func (p *taskPersistenceClient) BestEffortDeleteTask(ctx context.Context, request *BestEffortDeleteTaskRequest) {
+	p.persistence.BestEffortDeleteTask(ctx, request)
+}
+
+func (p *taskPersistenceClient) Search(ctx context.Context, request *SearchTasksRequest) (_ *SearchTasksResponse, retErr error) {
+	caller := headers.GetCallerInfo(ctx).CallerName
+	startTime := time.Now().UTC()
+	defer func() {
+		p.healthSignals.Record(CallerSegmentMissing, time.Since(startTime), retErr)
+		p.recordRequestMetrics(metrics.PersistenceSearchTasksScope, caller, time.Since(startTime), retErr)
+		p.recordDataLossMetrics(metrics.PersistenceSearchTasksScope, caller, retErr, "", "")
+	}()
+	return p.persistence.Search(ctx, request)
+}
+
 func (p *taskPersistenceClient) Close() {
 	p.persistence.Close()
 }
