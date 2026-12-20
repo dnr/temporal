@@ -38,6 +38,8 @@ message TaskInfo {
   // knows whether it belongs to a workflow bound to a session worker. Unset means no session, or a task spooled by an
   // older Matching; such a task is treated as an ordinary sticky task.
   temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 12;
+  // Per-task limiters attached to this task (not including whole-queue limiters).
+  repeated temporal.server.api.taskqueue.v1.LimiterRef limiters = 13;
 }
 
 // task_queue column

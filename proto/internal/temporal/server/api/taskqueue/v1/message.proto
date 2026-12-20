@@ -211,13 +211,15 @@ message ClientPartitionCounts {
   int32 backlog_cap = 4;
 }
 
-// LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
+// LimiterRef is a reference to a flow control limiter, optionally including a
+// specific slot reference. Limiters have namespace scope.
 message LimiterRef {
   // Type of limiter that owns the slot.
   temporal.server.api.enums.v1.LimiterType limiter_type = 1;
   // Identifier of the limiter within the namespace.
   string key = 2;
-  // Identifier for the reserved or committed slot. Empty for limiters that don't allocate slots.
+  // Identifier for the reserved or committed slot. Empty for limiters that
+  // don't allocate slots or when not referring to a specific slot.
   string slot_id = 3;
 }
 
