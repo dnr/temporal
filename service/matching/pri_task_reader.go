@@ -467,13 +467,19 @@ func (tr *priTaskReader) backoffSignal(duration time.Duration) {
 func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error {
 	ctx := tr.backlogMgr.tqCtx // FIXME: add iotimeout
 	db := tr.backlogMgr.db     // FIXME: move into db
+
+	tr.lock.Lock()
+	readLevel := tr.readLevel
+	tr.lock.Unlock()
+
 	req := persistence.SearchTasksRequest{
-		NamespaceID: db.queue.NamespaceId(),
-		TaskQueue:   db.queue.PersistenceName(),
-		TaskType:    db.queue.TaskType(),
-		Subqueue:    int(tr.subqueue),
-		PageSize:    100,
-		Query:       query,
+		NamespaceID:        db.queue.NamespaceId(),
+		TaskQueue:          db.queue.PersistenceName(),
+		TaskType:           db.queue.TaskType(),
+		Subqueue:           int(tr.subqueue),
+		PageSize:           100,
+		InclusiveMinTaskID: readLevel + 1,
+		Query:              query,
 	}
 	res, err := db.store.Search(ctx, &req)
 	if err != nil {
