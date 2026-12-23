@@ -308,6 +308,25 @@ func (h *Handler) Batch(ctx context.Context, req *fcpb.ConcurrencyServiceBatchRe
 	return res.res, res.err
 }
 
+func (h *Handler) Status(ctx context.Context, req *fcpb.ConcurrencyServiceStatusRequest) (retRes *fcpb.ConcurrencyServiceStatusResponse, retErr error) {
+	defer log.CapturePanic(h.logger, &retErr)
+
+	return chasm.ReadComponent(
+		ctx,
+		chasm.NewComponentRef[*Component](chasm.ExecutionKey{
+			NamespaceID: req.GetNamespaceId(),
+			BusinessID:  req.GetKey(),
+		}),
+		func(c *Component, cctx chasm.Context, _ *fcpb.ConcurrencyServiceStatusRequest) (*fcpb.ConcurrencyServiceStatusResponse, error) {
+			return &fcpb.ConcurrencyServiceStatusResponse{
+				Generation:     c.Generation,
+				AvailableSlots: c.effectiveAvailableSlots(cctx.Now(c)),
+			}, nil
+		},
+		req,
+	)
+}
+
 func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequest) (retRes *fcpb.ConcurrencyServiceWaitResponse, retErr error) {
 	defer log.CapturePanic(h.logger, &retErr)
 

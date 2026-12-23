@@ -118,6 +118,21 @@ message ConcurrencyServiceWaitResponse {
   int32 wake_tokens = 2;
 }
 
+message ConcurrencyServiceStatusRequest {
+  // Namespace that the limiter exists in.
+  string namespace_id = 1;
+  // Key to identify the limiter within the namespace.
+  string key = 2;
+}
+
+message ConcurrencyServiceStatusResponse {
+  // Generation of limiter state.
+  int64 generation = 1;
+  // Number of slots available at the time of the call (counting expired reservations as
+  // available).
+  int32 available_slots = 2;
+}
+
 service ConcurrencyService {
   // Batch applies a batch of operations to one limiter. A limiter lives within one
   // namespace and is identified by a key.
@@ -134,6 +149,13 @@ service ConcurrencyService {
   // different durability, so callers should not assume that e.g. a Reserve plus Commit in one
   // batch means that the Reserve was durable.
   rpc Batch(ConcurrencyServiceBatchRequest) returns (ConcurrencyServiceBatchResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "key";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
+  // Status returns the current state of a limiter without modifying it (a "short poll").
+  // If the limiter doesn't exist, returns NotFound.
+  rpc Status(ConcurrencyServiceStatusRequest) returns (ConcurrencyServiceStatusResponse) {
     option (temporal.server.api.routing.v1.routing).business_id = "key";
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }

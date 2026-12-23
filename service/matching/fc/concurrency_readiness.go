@@ -18,7 +18,21 @@ import (
 	"go.temporal.io/server/common/util"
 )
 
-const concurrencyBlockedRetention = time.Minute
+const (
+	concurrencyBlockedRetention = time.Minute
+	// How long to retain a concurrency limiter with tokens whose state we learned from the
+	// server. Without this, such limiters would be dropped right away (since a new one would be
+	// initialized optimistically), and we'd lose state learned by status checks.
+	// TODO(fcidx): make configurable and bound by cache size
+	concurrencyResolvedRetention = 30 * time.Second
+	// How long cached state from the server is considered fresh enough to answer a status
+	// query without calling the server again.
+	// TODO(fcidx): make configurable
+	concurrencyStatusFreshness = 5 * time.Second
+	// Tokens to report for a limiter that doesn't exist on the server yet. Such limiters are
+	// created with an effectively unlimited limit.
+	nonexistentLimiterTokens = 1000
+)
 
 var ErrConcurrencyBlocked = serviceerror.NewFailedPrecondition("blocked by concurrency limit")
 
@@ -46,6 +60,10 @@ type concurrencyState struct {
 	slotsHintGeneration int64
 	slotsHint           int32
 	hasSlotsHint        bool
+	// known is true if tokens has been set from server state at least once (as opposed to the
+	// optimistic initial value). knownAt is when (in elapsedSeconds).
+	known   bool
+	knownAt int32
 }
 
 func (r *Readiness) getConcurrencyLimiter(nsID namespace.ID, key string) *concurrencyState {
@@ -208,7 +226,59 @@ func (cs *concurrencyState) updateTokensLocked(gen int64, tokens int32) bool {
 	cs.generation = gen
 	cs.tokens = tokens
 	cs.tokensSeq++
+	cs.known = true
+	cs.knownAt = cs.rs.r.elapsedSeconds(cs.rs.r.timeSource.Now())
 	return true
+}
+
+// CachedConcurrencyStatus returns the cached number of available tokens for a concurrency
+// limiter, if we have fresh enough state for it. This does not do io.
+func (r *Readiness) CachedConcurrencyStatus(nsID namespace.ID, key string) (tokens int32, ok bool) {
+	rs := r.getShard(nsID)
+	rs.lock.Lock()
+	defer rs.lock.Unlock()
+
+	cs := rs.concurrencyLimiters[nsID.String()+key]
+	if cs == nil {
+		return 0, false
+	}
+	if cs.goroCancel != nil {
+		// A Wait call is running, so our state is as up to date as it can be.
+		return cs.tokens, true
+	}
+	if cs.known {
+		age := time.Duration(r.elapsedSeconds(r.timeSource.Now())-cs.knownAt) * time.Second
+		if age < concurrencyStatusFreshness {
+			return cs.tokens, true
+		}
+	}
+	return 0, false
+}
+
+// ResolveConcurrencyStatus calls the concurrency service to get the current state of a
+// limiter, updates the cache, and returns the number of available tokens.
+func (r *Readiness) ResolveConcurrencyStatus(ctx context.Context, nsID namespace.ID, key string) (int32, error) {
+	if r.concurrencyServiceClient == nil {
+		return 0, serviceerror.NewUnavailable("no concurrency service client")
+	}
+	cs := r.getConcurrencyLimiter(nsID, key)
+	defer cs.unpin()
+
+	res, err := r.concurrencyServiceClient.Status(ctx, &fcpb.ConcurrencyServiceStatusRequest{
+		NamespaceId: nsID.String(),
+		Key:         key,
+	})
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		// The limiter doesn't exist yet, it will be created with no effective limit.
+		return nonexistentLimiterTokens, nil
+	} else if err != nil {
+		return 0, err
+	}
+	cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlots(), notifyAsync)
+
+	cs.rs.lock.Lock()
+	defer cs.rs.lock.Unlock()
+	return cs.tokens, nil
 }
 
 // getSlotsHint returns the slots hint to pass on to other partitions, or nil if we don't have
@@ -319,8 +389,14 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 
 func (cs *concurrencyState) droppableLocked(params gcParameters) bool {
 	// Subtract in int32 so recent ages remain valid across the seconds counter wrapping.
-	age := cs.rs.r.elapsedSeconds(params.now) - cs.lastUsed
-	return cs.tokens > 0 || time.Duration(age)*time.Second >= params.concurrencyRetention
+	age := time.Duration(cs.rs.r.elapsedSeconds(params.now)-cs.lastUsed) * time.Second
+	if cs.tokens > 0 {
+		// A limiter with tokens would be re-initialized in an equivalent state, except that
+		// we'd lose state learned from the server.
+		knownAge := time.Duration(cs.rs.r.elapsedSeconds(params.now)-cs.knownAt) * time.Second
+		return !cs.known || knownAge >= concurrencyResolvedRetention
+	}
+	return age >= params.concurrencyRetention
 }
 
 func (cs *concurrencyState) unpin() {

@@ -20,8 +20,9 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	ConcurrencyService_Batch_FullMethodName = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Batch"
-	ConcurrencyService_Wait_FullMethodName  = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Wait"
+	ConcurrencyService_Batch_FullMethodName  = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Batch"
+	ConcurrencyService_Status_FullMethodName = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Status"
+	ConcurrencyService_Wait_FullMethodName   = "/temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService/Wait"
 )
 
 // ConcurrencyServiceClient is the client API for ConcurrencyService service.
@@ -43,6 +44,9 @@ type ConcurrencyServiceClient interface {
 	// different durability, so callers should not assume that e.g. a Reserve plus Commit in one
 	// batch means that the Reserve was durable.
 	Batch(ctx context.Context, in *ConcurrencyServiceBatchRequest, opts ...grpc.CallOption) (*ConcurrencyServiceBatchResponse, error)
+	// Status returns the current state of a limiter without modifying it (a "short poll").
+	// If the limiter doesn't exist, returns NotFound.
+	Status(ctx context.Context, in *ConcurrencyServiceStatusRequest, opts ...grpc.CallOption) (*ConcurrencyServiceStatusResponse, error)
 	// Wait is a long-poll RPC that returns when at least one slot is free, or timeout.
 	Wait(ctx context.Context, in *ConcurrencyServiceWaitRequest, opts ...grpc.CallOption) (*ConcurrencyServiceWaitResponse, error)
 }
@@ -58,6 +62,15 @@ func NewConcurrencyServiceClient(cc grpc.ClientConnInterface) ConcurrencyService
 func (c *concurrencyServiceClient) Batch(ctx context.Context, in *ConcurrencyServiceBatchRequest, opts ...grpc.CallOption) (*ConcurrencyServiceBatchResponse, error) {
 	out := new(ConcurrencyServiceBatchResponse)
 	err := c.cc.Invoke(ctx, ConcurrencyService_Batch_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *concurrencyServiceClient) Status(ctx context.Context, in *ConcurrencyServiceStatusRequest, opts ...grpc.CallOption) (*ConcurrencyServiceStatusResponse, error) {
+	out := new(ConcurrencyServiceStatusResponse)
+	err := c.cc.Invoke(ctx, ConcurrencyService_Status_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +105,9 @@ type ConcurrencyServiceServer interface {
 	// different durability, so callers should not assume that e.g. a Reserve plus Commit in one
 	// batch means that the Reserve was durable.
 	Batch(context.Context, *ConcurrencyServiceBatchRequest) (*ConcurrencyServiceBatchResponse, error)
+	// Status returns the current state of a limiter without modifying it (a "short poll").
+	// If the limiter doesn't exist, returns NotFound.
+	Status(context.Context, *ConcurrencyServiceStatusRequest) (*ConcurrencyServiceStatusResponse, error)
 	// Wait is a long-poll RPC that returns when at least one slot is free, or timeout.
 	Wait(context.Context, *ConcurrencyServiceWaitRequest) (*ConcurrencyServiceWaitResponse, error)
 	mustEmbedUnimplementedConcurrencyServiceServer()
@@ -103,6 +119,9 @@ type UnimplementedConcurrencyServiceServer struct {
 
 func (UnimplementedConcurrencyServiceServer) Batch(context.Context, *ConcurrencyServiceBatchRequest) (*ConcurrencyServiceBatchResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Batch not implemented")
+}
+func (UnimplementedConcurrencyServiceServer) Status(context.Context, *ConcurrencyServiceStatusRequest) (*ConcurrencyServiceStatusResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Status not implemented")
 }
 func (UnimplementedConcurrencyServiceServer) Wait(context.Context, *ConcurrencyServiceWaitRequest) (*ConcurrencyServiceWaitResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Wait not implemented")
@@ -138,6 +157,24 @@ func _ConcurrencyService_Batch_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConcurrencyService_Status_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConcurrencyServiceStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConcurrencyServiceServer).Status(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConcurrencyService_Status_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConcurrencyServiceServer).Status(ctx, req.(*ConcurrencyServiceStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ConcurrencyService_Wait_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ConcurrencyServiceWaitRequest)
 	if err := dec(in); err != nil {
@@ -166,6 +203,10 @@ var ConcurrencyService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Batch",
 			Handler:    _ConcurrencyService_Batch_Handler,
+		},
+		{
+			MethodName: "Status",
+			Handler:    _ConcurrencyService_Status_Handler,
 		},
 		{
 			MethodName: "Wait",
