@@ -515,26 +515,36 @@ func (tr *priTaskReader) backoffSignal(duration time.Duration) {
 
 // discovery
 
-func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error {
-	ctx := tr.backlogMgr.tqCtx // FIXME: add iotimeout
-	db := tr.backlogMgr.db     // FIXME: move into db
+// discover searches for tasks beyond the read level that may be ready, and loads them as
+// non-head tasks. It returns the number of tasks loaded and the search coverage.
+func (tr *priTaskReader) discover(
+	ctx context.Context,
+	query persistence.SearchTasksQuery,
+	pageSize int,
+) (int, persistence.SearchCoverage, error) {
+	db := tr.backlogMgr.db // TODO(fcidx): move into db
 
 	tr.lock.Lock()
 	readLevel := tr.readLevel
+	exclude := make([]int64, 0, tr.nonHead.Len())
+	tr.nonHead.Scan(func(id int64, _ struct{}) bool {
+		exclude = append(exclude, id)
+		return true
+	})
 	tr.lock.Unlock()
 
-	req := persistence.SearchTasksRequest{
+	res, err := db.store.Search(ctx, &persistence.SearchTasksRequest{
 		NamespaceID:        db.queue.NamespaceId(),
 		TaskQueue:          db.queue.PersistenceName(),
 		TaskType:           db.queue.TaskType(),
 		Subqueue:           int(tr.subqueue),
-		PageSize:           100,
+		PageSize:           pageSize,
 		InclusiveMinTaskID: readLevel + 1,
+		ExcludeTaskIDs:     exclude,
 		Query:              query,
-	}
-	res, err := db.store.Search(ctx, &req)
+	})
 	if err != nil {
-		return err
+		return 0, persistence.SearchCoverageIncomplete, err
 	}
 
 	tr.lock.Lock()
@@ -543,7 +553,7 @@ func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error
 	tr.lock.Unlock()
 
 	tr.addNewTasks(tasks)
-	return nil
+	return len(tasks), res.Coverage, nil
 }
 
 // shouldDropDiscoveredTaskLocked returns true if a task returned from discovery should not be

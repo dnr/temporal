@@ -131,6 +131,7 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 			nil,
 			s.metricsCap,
 			false,
+			backlogDiscoveryEnv{},
 		)
 	}
 }

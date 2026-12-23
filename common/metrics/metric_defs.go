@@ -1621,6 +1621,19 @@ var (
 		"fc_per_task_blocked_tasks",
 		WithDescription("Backlog tasks loaded in memory that are blocked by per-task flow control limiters"),
 	)
+	TaskDiscoverySearches = NewCounterDef(
+		"task_discovery_searches",
+		WithDescription("Task discovery searches, tagged by outcome (search coverage or error)"),
+	)
+	TaskDiscoverySearchLatency = NewTimerDef("task_discovery_search_latency")
+	TaskDiscoveryTasksFound    = NewCounterDef(
+		"task_discovery_tasks_found",
+		WithDescription("Tasks loaded by task discovery"),
+	)
+	TaskDiscoveryLimiterQueries = NewCounterDef(
+		"task_discovery_limiter_queries",
+		WithDescription("Limiter status queries from task discovery, tagged by outcome (cached, resolved, budget_exhausted, error)"),
+	)
 	TaskDiscoveryNonHeadTasks = NewGaugeDef(
 		"task_discovery_non_head_tasks",
 		WithDescription("Backlog tasks loaded in memory by task discovery (beyond the sequential read level)"),

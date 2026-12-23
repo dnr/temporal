@@ -19,8 +19,11 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/softassert"
+	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -46,6 +49,35 @@ type (
 		// skipFinalUpdate controls behavior on Stop: if it's false, we try to write one final
 		// update before unloading
 		skipFinalUpdate atomic.Bool
+
+		// task discovery
+		discoveryEnv         backlogDiscoveryEnv
+		discoveryUnsupported atomic.Bool
+		discoveryInFlight    atomic.Bool
+		lastDiscovery        time.Time // only accessed while discoveryInFlight is held
+	}
+
+	// backlogDiscoveryEnv holds what a backlog manager needs for task discovery. The zero value
+	// disables discovery.
+	backlogDiscoveryEnv struct {
+		readiness        *fc.Readiness
+		hasWaitingPoller func() bool
+	}
+
+	discoverRequest struct {
+		subqueue subqueueIndex
+		pageSize int
+		// resolveBudget is the maximum number of limiters to resolve with the concurrency
+		// service during the search.
+		resolveBudget int
+		// optimisticTokens is the number of tasks to include for a limiter whose state is not
+		// known (after the budget is used up, or on error).
+		optimisticTokens int32
+	}
+
+	discoverResult struct {
+		found    int
+		coverage persistence.SearchCoverage
 	}
 
 	priorityKey int32
@@ -63,6 +95,7 @@ func newPriBacklogManager(
 	matchingClient matchingservice.MatchingServiceClient,
 	metricsHandler metrics.Handler,
 	isDraining bool,
+	discoveryEnv backlogDiscoveryEnv,
 ) *priBacklogManagerImpl {
 	bmg := &priBacklogManagerImpl{
 		pqMgr:               pqMgr,
@@ -77,6 +110,7 @@ func newPriBacklogManager(
 		logger:              logger,
 		throttledLogger:     throttledLogger,
 		initializedError:    future.NewFuture[struct{}](),
+		discoveryEnv:        discoveryEnv,
 	}
 	bmg.taskWriter = newPriTaskWriter(bmg)
 	return bmg
@@ -206,6 +240,79 @@ func (c *priBacklogManagerImpl) getSubqueueForPriority(priority priorityKey) sub
 
 	// But if something went wrong, return zero.
 	return subqueueZero
+}
+
+const (
+	discoveryTimeout = time.Minute
+	// TODO(fcidx): make configurable
+	minDiscoveryInterval = 100 * time.Millisecond
+)
+
+var (
+	errDiscoveryUnsupported = errors.New("task discovery is not supported")
+	errDiscoveryBusy        = errors.New("task discovery already in progress")
+)
+
+func (c *priBacklogManagerImpl) discoverySupported() bool {
+	return c.discoveryEnv.readiness != nil && !c.discoveryUnsupported.Load()
+}
+
+// discover runs one task discovery search on one subqueue. Only one search may run at a time
+// per backlog manager (others get errDiscoveryBusy), and searches are paced to at most one per
+// minDiscoveryInterval. If the store doesn't support discovery, this returns
+// errDiscoveryUnsupported, now and forever.
+func (c *priBacklogManagerImpl) discover(ctx context.Context, req discoverRequest) (discoverResult, error) {
+	if !c.discoverySupported() {
+		return discoverResult{}, errDiscoveryUnsupported
+	}
+	if !c.discoveryInFlight.CompareAndSwap(false, true) {
+		return discoverResult{}, errDiscoveryBusy
+	}
+	defer c.discoveryInFlight.Store(false)
+
+	if wait := minDiscoveryInterval - time.Since(c.lastDiscovery); wait > 0 {
+		if err := util.InterruptibleSleep(ctx, wait); err != nil {
+			return discoverResult{}, err
+		}
+	}
+	c.lastDiscovery = time.Now()
+
+	c.subqueueLock.Lock()
+	var reader *priTaskReader
+	if int(req.subqueue) < len(c.subqueues) {
+		reader = c.subqueues[req.subqueue]
+	}
+	c.subqueueLock.Unlock()
+	if reader == nil {
+		return discoverResult{}, serviceerror.NewInvalidArgument("invalid subqueue")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
+	defer cancel()
+
+	query := newLimiterQuery(
+		c.discoveryEnv.readiness,
+		namespace.ID(c.db.queue.NamespaceId()),
+		req.resolveBudget,
+		req.optimisticTokens,
+		c.metricsHandler,
+	)
+	start := time.Now()
+	found, coverage, err := reader.discover(ctx, query, req.pageSize)
+	metrics.TaskDiscoverySearchLatency.With(c.metricsHandler).Record(time.Since(start))
+
+	if _, ok := errors.AsType[*serviceerror.Unimplemented](err); ok {
+		c.logger.Info("task store does not support task discovery, disabling")
+		c.discoveryUnsupported.Store(true)
+		return discoverResult{}, errDiscoveryUnsupported
+	} else if err != nil {
+		metrics.TaskDiscoverySearches.With(c.metricsHandler).Record(1, metrics.OutcomeTag("error"))
+		return discoverResult{}, err
+	}
+
+	metrics.TaskDiscoverySearches.With(c.metricsHandler).Record(1, metrics.OutcomeTag(coverage.String()))
+	metrics.TaskDiscoveryTasksFound.With(c.metricsHandler).Record(int64(found))
+	return discoverResult{found: found, coverage: coverage}, nil
 }
 
 func (c *priBacklogManagerImpl) emitDiscoveryGauges() {

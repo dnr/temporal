@@ -38,7 +38,6 @@ type MatcherDataSuite struct {
 	md  matcherData
 	fcr *fc.Readiness
 	fcm *fcManager
-
 }
 
 func TestMatcherDataSuite(t *testing.T) {

@@ -209,6 +209,12 @@ func newPhysicalTaskQueueManager(
 			e.matchingRawClient,
 			taggedMetricsHandler,
 			false,
+			backlogDiscoveryEnv{
+				readiness: partitionMgr.fcManager.readiness,
+				hasWaitingPoller: func() bool {
+					return pqMgr.matcher != nil && pqMgr.matcher.HasWaitingPoller()
+				},
+			},
 		)
 	}
 
@@ -370,6 +376,7 @@ func (c *physicalTaskQueueManagerImpl) SetupDraining() {
 			c.partitionMgr.engine.matchingRawClient,
 			c.metricsHandler,
 			true,
+			backlogDiscoveryEnv{}, // no discovery on draining queues
 		)
 	case *priBacklogManagerImpl:
 		logger = log.With(c.logger, backlogTagFairnessDrain)

@@ -109,7 +109,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		s.logger,
 		s.metricsHandler,
 		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false)),
-		func() {},                 // markAlive
+		func() {}, // markAlive
 		func() string { return "workflow" },
 		func(string) error { return nil },
 	)
