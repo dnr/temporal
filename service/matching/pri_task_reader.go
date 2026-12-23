@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tidwall/btree"
@@ -30,6 +31,13 @@ const (
 )
 
 type (
+	// blockedCounter counts tasks blocked in a matcher. The matcher updates it under its own
+	// lock, so onChange must be quick and must not take matcher locks.
+	blockedCounter struct {
+		n        atomic.Int64
+		onChange func()
+	}
+
 	priTaskReader struct {
 		backlogMgr      *priBacklogManagerImpl
 		subqueue        subqueueIndex
@@ -45,6 +53,10 @@ type (
 		backlogAge backlogAgeTracker
 
 		addRetries *semaphore.Weighted
+
+		// blocked counts tasks from this subqueue (head or non-head) that are blocked in the
+		// matcher by per-task limiters.
+		blocked blockedCounter
 
 		// ack manager state
 		outstandingTasks btree.Map[int64, bool] // TaskID->acked
@@ -76,7 +88,7 @@ func newPriTaskReader(
 	initialAckLevel int64,
 ) *priTaskReader {
 	subqueueTag := tag.Int("subqueue-id", int(subqueue))
-	return &priTaskReader{
+	tr := &priTaskReader{
 		backlogMgr:      backlogMgr,
 		subqueue:        subqueue,
 		notifyC:         make(chan struct{}, 1),
@@ -95,11 +107,29 @@ func newPriTaskReader(
 		// gc state
 		lastGCTime: time.Now(),
 	}
+	tr.blocked.onChange = tr.onBlockedChange
+	return tr
+}
+
+func (tr *priTaskReader) onBlockedChange() {
+	// More blocked tasks may mean we should load more. Let the pump decide.
+	tr.SignalTaskLoading()
 }
 
 // Start priTaskReader background goroutines.
 func (tr *priTaskReader) Start() {
 	go tr.getTasksPump()
+}
+
+func (c *blockedCounter) add(blocked bool) {
+	if blocked {
+		c.n.Add(1)
+	} else {
+		c.n.Add(-1)
+	}
+	if c.onChange != nil {
+		c.onChange()
+	}
 }
 
 func (tr *priTaskReader) SignalTaskLoading() {
@@ -162,8 +192,7 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 
 	tr.maybeGCLocked()
 
-	// use == so we just signal once when we cross this threshold
-	if tr.loadedTasks == tr.backlogMgr.config.GetTasksReloadAt() {
+	if ok, _ := tr.shouldLoadLocked(); ok {
 		tr.SignalTaskLoading()
 	}
 
@@ -182,13 +211,16 @@ func (tr *priTaskReader) getTasksPump() {
 		case <-tr.notifyC:
 		}
 
-		if tr.getLoadedTasks() > tr.backlogMgr.config.GetTasksReloadAt() {
-			// Too many loaded already, ignore this signal. We'll get another signal when
-			// loadedTasks drops low enough.
+		tr.lock.Lock()
+		load, pageSize := tr.shouldLoadLocked()
+		tr.lock.Unlock()
+		if !load {
+			// Enough loaded already, or no room. Ignore this signal. We'll get another signal
+			// when tasks complete or blocked tasks change.
 			continue
 		}
 
-		batch, err := tr.getTaskBatch(ctx)
+		batch, err := tr.getTaskBatch(ctx, pageSize)
 		tr.backlogMgr.signalIfFatal(err)
 		if err != nil {
 			// TODO: Should we ever stop retrying on db errors?
@@ -224,7 +256,7 @@ type getTasksBatchResponse struct {
 // Returns a batch of tasks from persistence starting form current read level.
 // Also return a number that can be used to update readLevel
 // Also return a bool to indicate whether read is finished
-func (tr *priTaskReader) getTaskBatch(ctx context.Context) (getTasksBatchResponse, error) {
+func (tr *priTaskReader) getTaskBatch(ctx context.Context, pageSize int) (getTasksBatchResponse, error) {
 	tr.lock.Lock()
 	readLevel := tr.readLevel
 	tr.lock.Unlock()
@@ -239,7 +271,7 @@ func (tr *priTaskReader) getTaskBatch(ctx context.Context) (getTasksBatchRespons
 			tr.subqueue,
 			readLevel+1,
 			upper+1,
-			tr.backlogMgr.config.GetTasksBatchSize(),
+			pageSize,
 		)
 		if err != nil {
 			return getTasksBatchResponse{}, err
@@ -322,6 +354,7 @@ func (tr *priTaskReader) recordNewTasksLocked(tasks []*persistencespb.AllocatedT
 func (tr *priTaskReader) addNewTasks(tasks []*persistencespb.AllocatedTaskInfo) {
 	for _, t := range tasks {
 		task := newInternalTaskFromBacklog(t, tr.completeTask)
+		task.blockedCounter = &tr.blocked
 		tr.backlogMgr.setPriority(task)
 		tr.addTaskToMatcher(task)
 	}
@@ -559,6 +592,32 @@ func (tr *priTaskReader) bestEffortDelete(taskID int64) {
 		Subqueue:    int(tr.subqueue),
 		TaskID:      taskID,
 	})
+}
+
+// shouldLoadLocked returns true if the pump should load more tasks sequentially, and how many.
+//
+// We load more when the number of loaded tasks that are not blocked by per-task limiters is at
+// or below ReloadAt, as long as there's room in the head for a reasonable batch. If the head
+// is full of blocked tasks, we can't load more sequentially, and it's up to discovery.
+func (tr *priTaskReader) shouldLoadLocked() (bool, int) {
+	reloadAt := tr.backlogMgr.config.GetTasksReloadAt()
+	batchSize := tr.backlogMgr.config.GetTasksBatchSize()
+	if tr.eligibleLocked() > reloadAt {
+		return false, 0
+	}
+	// The head may hold up to batchSize+reloadAt tasks (same as before blocked tasks were
+	// considered).
+	room := batchSize + reloadAt - tr.loadedTasks
+	if room < max(reloadAt, 1) {
+		return false, 0
+	}
+	return true, min(batchSize, room)
+}
+
+// eligibleLocked returns the number of loaded tasks (head and non-head) that aren't blocked by
+// per-task limiters.
+func (tr *priTaskReader) eligibleLocked() int {
+	return tr.loadedTasks + tr.nonHead.Len() - int(tr.blocked.n.Load())
 }
 
 // ack manager

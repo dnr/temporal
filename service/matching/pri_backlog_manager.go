@@ -208,6 +208,22 @@ func (c *priBacklogManagerImpl) getSubqueueForPriority(priority priorityKey) sub
 	return subqueueZero
 }
 
+func (c *priBacklogManagerImpl) emitDiscoveryGauges() {
+	c.subqueueLock.Lock()
+	subqueues := slices.Clone(c.subqueues)
+	c.subqueueLock.Unlock()
+
+	var blocked, nonHead int
+	for _, r := range subqueues {
+		r.lock.Lock()
+		blocked += int(r.blocked.n.Load())
+		nonHead += r.nonHead.Len()
+		r.lock.Unlock()
+	}
+	metrics.FlowControlPerTaskBlockedTasks.With(c.metricsHandler).Record(float64(blocked))
+	metrics.TaskDiscoveryNonHeadTasks.With(c.metricsHandler).Record(float64(nonHead))
+}
+
 func (c *priBacklogManagerImpl) periodicSync() {
 	for {
 		select {
@@ -218,6 +234,8 @@ func (c *priBacklogManagerImpl) periodicSync() {
 			err := c.db.SyncState(ctx)
 			cancel()
 			c.signalIfFatal(err)
+
+			c.emitDiscoveryGauges()
 
 			if c.hasFinishedDraining() {
 				c.pqMgr.FinishedDraining()

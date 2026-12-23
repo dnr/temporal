@@ -146,7 +146,24 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	limiters = m.updateWholeQueueConcurrencyLimiter(cfg, cfgVersion, limiters)
 	limiters = m.updateLocalRateLimiter(limiters, m.rateLimitManager.GetWholeQueueLimit())
 	limiters = m.updateFairnessRateLimiter(limiters, task.getPriority())
+	// Add per-task limiters last so that config limiters take precedence if we hit MaxLimiters.
+	limiters = m.addTaskLimiters(limiters, task)
 	return limiters, nil
+}
+
+// addTaskLimiters adds limiters attached to the task itself (TaskInfo.limiters). These don't
+// change, so they only need to be added once.
+func (m *fcManager) addTaskLimiters(limiters []fc.Limiter, task *internalTask) []fc.Limiter {
+	if task.event == nil {
+		return limiters
+	}
+	for _, ref := range task.event.GetData().GetLimiters() {
+		limiters = m.addOrUpdateLimiter(fc.Limiter{
+			LimiterKey: fc.LimiterKey{Type: ref.GetLimiterType(), Key: ref.GetKey()},
+			Source:     fc.LimiterSourceTask,
+		}, limiters)
+	}
+	return limiters
 }
 
 func (m *fcManager) updateWholeQueueConcurrencyLimiter(cfg *taskqueuepb.TaskQueueConfig, cfgVersion int64, limiters []fc.Limiter) []fc.Limiter {

@@ -411,7 +411,7 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnGapDrain() 
 	// Each empty batch advances the ack level via setReadLevelAfterGap.
 	tr := newPriTaskReader(blm, subqueueZero, 0)
 	for {
-		batch, err := tr.getTaskBatch(blm.tqCtx)
+		batch, err := tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 		s.Require().NoError(err)
 		s.Require().Empty(batch.tasks)
 		tr.setReadLevelAfterGap(batch.readLevel)
@@ -482,7 +482,7 @@ func (s *BacklogManagerTestSuite) TestSetReadLevelAfterGap_IgnoresStaleLevels() 
 	blm, tr, start := s.initPriReaderAtEnd()
 
 	// The pump snapshots readLevel and maxReadLevel, both == start, so getTaskBatch does no IO.
-	batch, err := tr.getTaskBatch(blm.tqCtx)
+	batch, err := tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 	s.Require().NoError(err)
 	s.Require().Empty(batch.tasks)
 	s.Require().True(batch.isReadBatchDone)
@@ -520,7 +520,7 @@ func (s *BacklogManagerTestSuite) TestSetReadLevelAfterGap_NoReloadSignalWhenCau
 	}
 	blm, tr, start := s.initPriReaderAtEnd()
 
-	batch, err := tr.getTaskBatch(blm.tqCtx)
+	batch, err := tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 	s.Require().NoError(err)
 	s.Require().Equal(start, batch.readLevel)
 
@@ -571,12 +571,12 @@ func (s *BacklogManagerTestSuite) testSetReadLevelAfterGapExpiredTail(maxReadLev
 	tasks[0].finish(nil)
 	s.Require().Equal(start+1, s.dbAckLevel(blm))
 
-	batch, err := tr.getTaskBatch(blm.tqCtx)
+	batch, err := tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 	s.Require().NoError(err)
 	s.Require().Len(batch.tasks, 1)
 	tr.processTaskBatch(batch.tasks)
 
-	batch, err = tr.getTaskBatch(blm.tqCtx)
+	batch, err = tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 	s.Require().NoError(err)
 	s.Require().Empty(batch.tasks)
 	s.Require().True(batch.isReadBatchDone)
@@ -689,14 +689,14 @@ func (s *BacklogManagerTestSuite) TestGetTaskBatch_ReadsInRangeSizedChunks() {
 	maxRL := start + 12*rangeSize
 	blm.db.setMaxReadLevelForTesting(subqueueZero, maxRL)
 
-	batch, err := tr.getTaskBatch(blm.tqCtx)
+	batch, err := tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 	s.Require().NoError(err)
 	s.Empty(batch.tasks)
 	s.Equal(start+10*rangeSize, batch.readLevel)
 	s.False(batch.isReadBatchDone)
 
 	tr.setReadLevelAfterGap(batch.readLevel)
-	batch, err = tr.getTaskBatch(blm.tqCtx)
+	batch, err = tr.getTaskBatch(blm.tqCtx, blm.config.GetTasksBatchSize())
 	s.Require().NoError(err)
 	s.Empty(batch.tasks)
 	s.Equal(maxRL, batch.readLevel)

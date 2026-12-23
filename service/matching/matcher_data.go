@@ -224,6 +224,7 @@ func (b *taskBTree) Remove(task *internalTask) {
 
 func (b *taskBTree) removeBookkeeping(task *internalTask) {
 	task.queued = false
+	setCountedBlocked(task, false)
 	if task.source == enumsspb.TASK_SOURCE_DB_BACKLOG && task.forwardInfo == nil {
 		b.ages.record(task.event.Data.CreateTime, -1)
 	}
@@ -239,7 +240,19 @@ func (b *taskBTree) moveToBlockedInScan(task *internalTask, idx int8) btree.Acti
 	}
 	task.blockedIdx = idx
 	tree.Set(task)
+	// Only count tasks blocked by per-task limiters: those are the ones that discovery can find
+	// alternatives to. If a whole-queue limiter is blocked, discovery won't help.
+	setCountedBlocked(task, task.limiters[idx].Source == fc.LimiterSourceTask)
 	return btree.Delete
+}
+
+// setCountedBlocked updates the task's blockedCounter. Call with matcherData lock held.
+func setCountedBlocked(task *internalTask, counted bool) {
+	if task.blockedCounter == nil || task.countedBlocked == counted {
+		return
+	}
+	task.countedBlocked = counted
+	task.blockedCounter.add(counted)
 }
 
 func (b *taskBTree) unblock(key fc.LimiterKey, num int) {
@@ -253,6 +266,7 @@ func (b *taskBTree) unblock(key fc.LimiterKey, num int) {
 			break
 		}
 		task.blockedIdx = -1
+		setCountedBlocked(task, false)
 		b.eligible.Set(task)
 	}
 	if tree.Len() == 0 {
@@ -264,6 +278,7 @@ func (b *taskBTree) unblockAll() {
 	for _, tree := range b.blocked {
 		tree.Scan(func(task *internalTask) bool {
 			task.blockedIdx = -1
+			setCountedBlocked(task, false)
 			b.eligible.Set(task)
 			return true
 		})
@@ -276,11 +291,17 @@ func (b *taskBTree) unblockAll() {
 type blockedStats struct {
 	rateLimited        int
 	concurrencyLimited int
+	// blocked by a per-task limiter (any type)
+	perTaskLimited int
 }
 
 // BlockedStats returns counts of blocked tasks by the type of limiter that blocked them.
 func (b *taskBTree) BlockedStats() (stats blockedStats) {
 	for key, tree := range b.blocked {
+		if minTask, ok := tree.Min(); ok && minTask.blockedIdx >= 0 &&
+			minTask.limiters[minTask.blockedIdx].Source == fc.LimiterSourceTask {
+			stats.perTaskLimited += tree.Len()
+		}
 		switch key.Type {
 		case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
 			stats.rateLimited += tree.Len()

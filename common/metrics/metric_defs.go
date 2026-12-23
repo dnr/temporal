@@ -1616,7 +1616,15 @@ var (
 	ReachabilityExitPointCounter = NewCounterDef("reachability_exit_point_count")
 
 	// Flow control
-	FlowControlCommitFailed = NewCounterDef("fc_commit_failed")
+	FlowControlCommitFailed        = NewCounterDef("fc_commit_failed")
+	FlowControlPerTaskBlockedTasks = NewGaugeDef(
+		"fc_per_task_blocked_tasks",
+		WithDescription("Backlog tasks loaded in memory that are blocked by per-task flow control limiters"),
+	)
+	TaskDiscoveryNonHeadTasks = NewGaugeDef(
+		"task_discovery_non_head_tasks",
+		WithDescription("Backlog tasks loaded in memory by task discovery (beyond the sequential read level)"),
+	)
 
 	// Worker
 	ExecutorTasksDoneCount                        = NewCounterDef("executor_done")

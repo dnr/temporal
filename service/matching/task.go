@@ -90,6 +90,11 @@ type (
 		// After construction, limiters should only be accessed under matcherData lock.
 		limiters []fc.Limiter
 		fcTx     *fc.Tx
+		// blockedCounter, if set, counts this task while it's blocked in a matcher by a
+		// per-task limiter. countedBlocked is true while it's counted. Both are managed by
+		// matcherData under its lock.
+		blockedCounter *blockedCounter
+		countedBlocked bool
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult

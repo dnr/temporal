@@ -15,7 +15,9 @@ const (
 	LimiterSourceInvalid LimiterSource = iota
 	// limiter came from task queue config
 	LimiterSourceConfig
-	// future: per-task, namespace policy, etc.
+	// limiter came from the task itself (TaskInfo.limiters)
+	LimiterSourceTask
+	// future: namespace policy, etc.
 )
 
 // LimiterKey identifies one flow control limiter.
