@@ -71,9 +71,9 @@ func TestNonNegligibleBacklogPriority(t *testing.T) {
 
 func TestNonNegligibleBacklogPriority_EmptySubqueueWithZeroThreshold(t *testing.T) {
 	priority := newPriorityBacklogManagerForTest(0, map[priorityKey]time.Duration{3: time.Second})
-	priority.subqueues[0].backlogAge = newBacklogAgeTracker()
+	priority.subqueues[0].backlogAge = backlogAgeTracker{}
 	fair := newFairBacklogManagerForTest(0, map[priorityKey]time.Duration{3: time.Second})
-	fair.subqueues[0].backlogAge = newBacklogAgeTracker()
+	fair.subqueues[0].backlogAge = backlogAgeTracker{}
 
 	require.Zero(t, priority.NonNegligibleBacklogPriority())
 	require.Zero(t, fair.NonNegligibleBacklogPriority())
@@ -92,7 +92,7 @@ func newPriorityBacklogManagerForTest(
 	for priority, age := range backlogs {
 		subqueue := subqueueIndex(len(priorities))
 		priorities[subqueue] = priority
-		reader := &priTaskReader{backlogAge: newBacklogAgeTracker()}
+		reader := &priTaskReader{}
 		reader.backlogAge.record(timestamppb.New(time.Now().Add(-age)), 1)
 		manager.subqueues[subqueue] = reader
 	}
@@ -112,7 +112,7 @@ func newFairBacklogManagerForTest(
 	for priority, age := range backlogs {
 		subqueue := subqueueIndex(len(priorities))
 		priorities[subqueue] = priority
-		reader := &fairTaskReader{backlogAge: newBacklogAgeTracker()}
+		reader := &fairTaskReader{}
 		reader.backlogAge.record(timestamppb.New(time.Now().Add(-age)), 1)
 		manager.subqueues[subqueue] = reader
 	}

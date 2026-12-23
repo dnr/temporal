@@ -78,7 +78,6 @@ func newPriTaskReader(
 			common.CreateReadTaskRetryPolicy(),
 			clock.NewRealTimeSource(),
 		),
-		backlogAge: newBacklogAgeTracker(),
 		addRetries: semaphore.NewWeighted(concurrentAddRetries),
 
 		// ack manager

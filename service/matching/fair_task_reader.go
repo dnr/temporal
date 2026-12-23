@@ -128,7 +128,6 @@ func newFairTaskReader(
 				WithExpirationInterval(backoff.NoInterval),
 			clock.NewRealTimeSource(),
 		),
-		backlogAge: newBacklogAgeTracker(),
 		addRetries: semaphore.NewWeighted(concurrentAddRetries),
 
 		// ack manager

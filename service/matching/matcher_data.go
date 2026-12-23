@@ -186,7 +186,6 @@ func newTaskBTree() taskBTree {
 	return taskBTree{
 		eligible: *newTaskBTreeG(32),
 		blocked:  make(map[fc.LimiterKey]*taskBTreeG),
-		ages:     newBacklogAgeTracker(),
 	}
 }
 

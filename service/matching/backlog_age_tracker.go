@@ -3,47 +3,40 @@ package matching
 import (
 	"time"
 
-	"github.com/emirpasic/gods/maps/treemap"
-	godsutils "github.com/emirpasic/gods/utils"
+	"github.com/tidwall/btree"
 	"go.temporal.io/server/common/util"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// backlogAgeTracker is not safe for concurrent use
+// backlogAgeTracker is not safe for concurrent use. The zero value is ready to use.
+// Do not copy a non-empty backlogAgeTracker: copies share btree nodes.
 type backlogAgeTracker struct {
-	tree treemap.Map // unix nano as int64 -> int (count)
-}
-
-func newBacklogAgeTracker() backlogAgeTracker {
-	return backlogAgeTracker{tree: *treemap.NewWith(godsutils.Int64Comparator)}
+	tree btree.Map[int64, int] // unix nano -> count
 }
 
 // record adds or removes a task from the tracker.
-func (b backlogAgeTracker) record(ts *timestamppb.Timestamp, delta int) {
+func (b *backlogAgeTracker) record(ts *timestamppb.Timestamp, delta int) {
 	if ts == nil {
 		return
 	}
 
 	createTime := ts.AsTime().UnixNano()
-	count := delta
-	if prev, ok := b.tree.Get(createTime); ok {
-		count += prev.(int) // nolint:revive
-	}
-	if count = max(0, count); count == 0 {
-		b.tree.Remove(createTime)
+	prev, _ := b.tree.Get(createTime)
+	if count := max(0, prev+delta); count == 0 {
+		b.tree.Delete(createTime)
 	} else {
-		b.tree.Put(createTime, count)
+		b.tree.Set(createTime, count)
 	}
 }
 
 // oldestTime returns the time of the oldest task in this backlog, or
 // the zero Time if empty.
-func (b backlogAgeTracker) oldestTime() time.Time {
-	if b.tree.Empty() {
+func (b *backlogAgeTracker) oldestTime() time.Time {
+	k, _, ok := b.tree.Min()
+	if !ok {
 		return time.Time{}
 	}
-	k, _ := b.tree.Min()
-	return time.Unix(0, k.(int64)) // nolint:revive
+	return time.Unix(0, k)
 }
 
 // minNonZeroTime returns the minimum time of a and b, ignoring zero times.

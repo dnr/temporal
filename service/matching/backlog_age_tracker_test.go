@@ -11,7 +11,7 @@ import (
 func TestBacklogAgeTracker(t *testing.T) {
 	t.Parallel()
 
-	b := newBacklogAgeTracker()
+	var b backlogAgeTracker
 	oldest := func() time.Time { return b.oldestTime().UTC() }
 	require.True(t, b.oldestTime().IsZero())
 
