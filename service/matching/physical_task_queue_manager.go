@@ -210,7 +210,8 @@ func newPhysicalTaskQueueManager(
 			taggedMetricsHandler,
 			false,
 			backlogDiscoveryEnv{
-				readiness: partitionMgr.fcManager.readiness,
+				readiness:     partitionMgr.fcManager.readiness,
+				driverFactory: e.backlogDriverFactory,
 				hasWaitingPoller: func() bool {
 					return pqMgr.matcher != nil && pqMgr.matcher.HasWaitingPoller()
 				},

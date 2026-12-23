@@ -71,6 +71,7 @@ import (
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/matching/backlogdriver"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/worker/workerdeployment"
@@ -249,6 +250,8 @@ type (
 
 		// Flow control readiness client
 		fcReadiness *fc.Readiness
+		// backlogDriverFactory creates task discovery drivers for priority backlogs. May be nil.
+		backlogDriverFactory backlogdriver.Factory
 
 		taskHookFactories []hooks.TaskHookFactory
 	}
@@ -345,7 +348,11 @@ func NewEngine(
 	partitionScalerFactory PartitionScalerFactory,
 	eventLogger otellog.Logger,
 	fcReadiness *fc.Readiness,
+	backlogDriverFactory backlogdriver.Factory,
 ) Engine {
+	if backlogDriverFactory == nil {
+		backlogDriverFactory = backlogdriver.NewSimpleDriver
+	}
 	scopedMetricsHandler := metricsHandler.WithTags(metrics.OperationTag(metrics.MatchingEngineScope))
 	e := &matchingEngineImpl{
 		status:                 common.DaemonStatusInitialized,
@@ -393,6 +400,7 @@ func NewEngine(
 		taskHookFactories:         taskHookFactories,
 		partitionScalerFactory:    partitionScalerFactory,
 		fcReadiness:               fcReadiness,
+		backlogDriverFactory:      backlogDriverFactory,
 	}
 	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		e.applyUserDataUpdateBatch,

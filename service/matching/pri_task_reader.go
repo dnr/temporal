@@ -114,6 +114,8 @@ func newPriTaskReader(
 func (tr *priTaskReader) onBlockedChange() {
 	// More blocked tasks may mean we should load more. Let the pump decide.
 	tr.SignalTaskLoading()
+	tr.backlogMgr.ensureDriver()
+	tr.backlogMgr.signalDriver()
 }
 
 // Start priTaskReader background goroutines.
@@ -185,6 +187,7 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 		// Completed a non-head task. It doesn't affect ack level, but it does reduce the
 		// backlog count.
 		tr.backlogMgr.db.updateAckLevelAndBacklogStats(tr.subqueue, tr.ackLevel, -1, tr.backlogAge.oldestTime())
+		tr.backlogMgr.signalDriver()
 		return
 	}
 
@@ -195,6 +198,7 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 	if ok, _ := tr.shouldLoadLocked(); ok {
 		tr.SignalTaskLoading()
 	}
+	tr.backlogMgr.signalDriver()
 
 	tr.backlogMgr.db.updateAckLevelAndBacklogStats(tr.subqueue, tr.ackLevel, -numAcked, tr.backlogAge.oldestTime())
 }
@@ -242,6 +246,7 @@ func (tr *priTaskReader) getTasksPump() {
 		}
 
 		tr.processTaskBatch(batch.tasks)
+		tr.backlogMgr.signalDriver()
 		// There may be more tasks.
 		tr.SignalTaskLoading()
 	}
@@ -612,16 +617,21 @@ func (tr *priTaskReader) bestEffortDelete(taskID int64) {
 func (tr *priTaskReader) shouldLoadLocked() (bool, int) {
 	reloadAt := tr.backlogMgr.config.GetTasksReloadAt()
 	batchSize := tr.backlogMgr.config.GetTasksBatchSize()
-	if tr.eligibleLocked() > reloadAt {
+	if tr.eligibleLocked() > reloadAt || tr.headFullLocked() {
 		return false, 0
 	}
-	// The head may hold up to batchSize+reloadAt tasks (same as before blocked tasks were
-	// considered).
-	room := batchSize + reloadAt - tr.loadedTasks
-	if room < max(reloadAt, 1) {
-		return false, 0
-	}
-	return true, min(batchSize, room)
+	return true, min(batchSize, tr.headRoomLocked())
+}
+
+// headRoomLocked returns how many more tasks the head may hold. The head may hold up to
+// batchSize+reloadAt tasks (same as before blocked tasks were considered).
+func (tr *priTaskReader) headRoomLocked() int {
+	return tr.backlogMgr.config.GetTasksBatchSize() + tr.backlogMgr.config.GetTasksReloadAt() - tr.loadedTasks
+}
+
+// headFullLocked returns true if there's not enough room in the head for a reasonable batch.
+func (tr *priTaskReader) headFullLocked() bool {
+	return tr.headRoomLocked() < max(tr.backlogMgr.config.GetTasksReloadAt(), 1)
 }
 
 // eligibleLocked returns the number of loaded tasks (head and non-head) that aren't blocked by

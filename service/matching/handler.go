@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching/backlogdriver"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/matching/workers"
@@ -82,6 +83,8 @@ type (
 		TaskHookFactories             []hooks.TaskHookFactory `group:"TaskHookFactories"`
 		PartitionScalerFactory        PartitionScalerFactory
 		FCReadiness                   *fc.Readiness
+		// BacklogDriverFactory may be provided to override the default task discovery driver.
+		BacklogDriverFactory backlogdriver.Factory `optional:"true"`
 	}
 )
 
@@ -129,6 +132,7 @@ func NewHandler(
 			params.PartitionScalerFactory,
 			params.EventLogger,
 			params.FCReadiness,
+			params.BacklogDriverFactory,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,

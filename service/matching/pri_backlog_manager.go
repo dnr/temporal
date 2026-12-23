@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/service/matching/backlogdriver"
 	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -54,30 +56,22 @@ type (
 		discoveryEnv         backlogDiscoveryEnv
 		discoveryUnsupported atomic.Bool
 		discoveryInFlight    atomic.Bool
-		lastDiscovery        time.Time // only accessed while discoveryInFlight is held
+		lastDiscovery        time.Time     // only accessed while discoveryInFlight is held
+		driverC              chan struct{} // signals the driver that state changed
+		driverOnce           sync.Once
 	}
 
 	// backlogDiscoveryEnv holds what a backlog manager needs for task discovery. The zero value
 	// disables discovery.
 	backlogDiscoveryEnv struct {
 		readiness        *fc.Readiness
+		driverFactory    backlogdriver.Factory
 		hasWaitingPoller func() bool
 	}
 
-	discoverRequest struct {
-		subqueue subqueueIndex
-		pageSize int
-		// resolveBudget is the maximum number of limiters to resolve with the concurrency
-		// service during the search.
-		resolveBudget int
-		// optimisticTokens is the number of tasks to include for a limiter whose state is not
-		// known (after the budget is used up, or on error).
-		optimisticTokens int32
-	}
-
-	discoverResult struct {
-		found    int
-		coverage persistence.SearchCoverage
+	// backlogDriverAdapter implements backlogdriver.Backlog for a priBacklogManagerImpl.
+	backlogDriverAdapter struct {
+		c *priBacklogManagerImpl
 	}
 
 	priorityKey int32
@@ -111,6 +105,7 @@ func newPriBacklogManager(
 		throttledLogger:     throttledLogger,
 		initializedError:    future.NewFuture[struct{}](),
 		discoveryEnv:        discoveryEnv,
+		driverC:             make(chan struct{}, 1),
 	}
 	bmg.taskWriter = newPriTaskWriter(bmg)
 	return bmg
@@ -135,6 +130,20 @@ func (c *priBacklogManagerImpl) signalIfFatal(err error) bool {
 
 func (c *priBacklogManagerImpl) Start() {
 	c.taskWriter.Start()
+}
+
+// ensureDriver starts the discovery driver if it's not already running. We start it lazily,
+// the first time a task is blocked by a per-task limiter, so that queues that never need
+// discovery don't run one.
+func (c *priBacklogManagerImpl) ensureDriver() {
+	c.driverOnce.Do(func() {
+		if !c.discoverySupported() || c.discoveryEnv.driverFactory == nil {
+			return
+		}
+		if driver := c.discoveryEnv.driverFactory(); driver != nil {
+			go driver.Run(c.tqCtx, backlogDriverAdapter{c: c})
+		}
+	})
 }
 
 func (c *priBacklogManagerImpl) Stop() {
@@ -248,43 +257,47 @@ const (
 	minDiscoveryInterval = 100 * time.Millisecond
 )
 
-var (
-	errDiscoveryUnsupported = errors.New("task discovery is not supported")
-	errDiscoveryBusy        = errors.New("task discovery already in progress")
-)
-
 func (c *priBacklogManagerImpl) discoverySupported() bool {
 	return c.discoveryEnv.readiness != nil && !c.discoveryUnsupported.Load()
 }
 
+// signalDriver tells the driver that state may have changed.
+func (c *priBacklogManagerImpl) signalDriver() {
+	select {
+	case c.driverC <- struct{}{}:
+	default:
+	}
+}
+
 // discover runs one task discovery search on one subqueue. Only one search may run at a time
-// per backlog manager (others get errDiscoveryBusy), and searches are paced to at most one per
+// per backlog manager (others get ErrBusy), and searches are paced to at most one per
 // minDiscoveryInterval. If the store doesn't support discovery, this returns
-// errDiscoveryUnsupported, now and forever.
-func (c *priBacklogManagerImpl) discover(ctx context.Context, req discoverRequest) (discoverResult, error) {
+// ErrDiscoveryUnsupported, now and forever.
+func (c *priBacklogManagerImpl) discover(ctx context.Context, req backlogdriver.DiscoverRequest) (backlogdriver.DiscoverResult, error) {
+	type result = backlogdriver.DiscoverResult
 	if !c.discoverySupported() {
-		return discoverResult{}, errDiscoveryUnsupported
+		return result{}, backlogdriver.ErrDiscoveryUnsupported
 	}
 	if !c.discoveryInFlight.CompareAndSwap(false, true) {
-		return discoverResult{}, errDiscoveryBusy
+		return result{}, backlogdriver.ErrBusy
 	}
 	defer c.discoveryInFlight.Store(false)
 
 	if wait := minDiscoveryInterval - time.Since(c.lastDiscovery); wait > 0 {
 		if err := util.InterruptibleSleep(ctx, wait); err != nil {
-			return discoverResult{}, err
+			return result{}, err
 		}
 	}
 	c.lastDiscovery = time.Now()
 
 	c.subqueueLock.Lock()
 	var reader *priTaskReader
-	if int(req.subqueue) < len(c.subqueues) {
-		reader = c.subqueues[req.subqueue]
+	if req.Subqueue >= 0 && req.Subqueue < len(c.subqueues) {
+		reader = c.subqueues[req.Subqueue]
 	}
 	c.subqueueLock.Unlock()
 	if reader == nil {
-		return discoverResult{}, serviceerror.NewInvalidArgument("invalid subqueue")
+		return result{}, serviceerror.NewInvalidArgument("invalid subqueue")
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, discoveryTimeout)
@@ -293,26 +306,82 @@ func (c *priBacklogManagerImpl) discover(ctx context.Context, req discoverReques
 	query := newLimiterQuery(
 		c.discoveryEnv.readiness,
 		namespace.ID(c.db.queue.NamespaceId()),
-		req.resolveBudget,
-		req.optimisticTokens,
+		req.ResolveBudget,
+		req.OptimisticTokens,
 		c.metricsHandler,
 	)
 	start := time.Now()
-	found, coverage, err := reader.discover(ctx, query, req.pageSize)
+	found, coverage, err := reader.discover(ctx, query, req.PageSize)
 	metrics.TaskDiscoverySearchLatency.With(c.metricsHandler).Record(time.Since(start))
 
 	if _, ok := errors.AsType[*serviceerror.Unimplemented](err); ok {
 		c.logger.Info("task store does not support task discovery, disabling")
 		c.discoveryUnsupported.Store(true)
-		return discoverResult{}, errDiscoveryUnsupported
+		return result{}, backlogdriver.ErrDiscoveryUnsupported
 	} else if err != nil {
 		metrics.TaskDiscoverySearches.With(c.metricsHandler).Record(1, metrics.OutcomeTag("error"))
-		return discoverResult{}, err
+		return result{}, err
 	}
 
 	metrics.TaskDiscoverySearches.With(c.metricsHandler).Record(1, metrics.OutcomeTag(coverage.String()))
 	metrics.TaskDiscoveryTasksFound.With(c.metricsHandler).Record(int64(found))
-	return discoverResult{found: found, coverage: coverage}, nil
+	// Loaded tasks changed
+	c.signalDriver()
+	return result{Found: found, Coverage: coverage}, nil
+}
+
+// snapshot returns the state of the backlog for the driver.
+func (c *priBacklogManagerImpl) snapshot() backlogdriver.Snapshot {
+	c.subqueueLock.Lock()
+	subqueues := slices.Clone(c.subqueues)
+	priorities := make([]priorityKey, len(subqueues))
+	for i := range subqueues {
+		priorities[i] = c.priorityBySubqueue[subqueueIndex(i)]
+	}
+	c.subqueueLock.Unlock()
+
+	reloadAt := c.config.GetTasksReloadAt()
+	snap := backlogdriver.Snapshot{
+		Subqueues:          make([]backlogdriver.SubqueueState, len(subqueues)),
+		DiscoverySupported: c.discoverySupported(),
+		ReloadAt:           reloadAt,
+		BatchSize:          c.config.GetTasksBatchSize(),
+	}
+	if c.discoveryEnv.hasWaitingPoller != nil {
+		snap.HasWaitingPoller = c.discoveryEnv.hasWaitingPoller()
+	}
+	for i, r := range subqueues {
+		maxReadLevel := c.db.GetMaxReadLevel(subqueueIndex(i))
+		r.lock.Lock()
+		snap.Subqueues[i] = backlogdriver.SubqueueState{
+			ID:           i,
+			Priority:     int32(priorities[i]),
+			Head:         r.loadedTasks,
+			NonHead:      r.nonHead.Len(),
+			Blocked:      int(r.blocked.n.Load()),
+			HeadFull:     r.headFullLocked(),
+			HasMore:      r.readLevel < maxReadLevel,
+			MaxReadLevel: maxReadLevel,
+		}
+		r.lock.Unlock()
+	}
+	// Highest priority (lowest priority key) first.
+	slices.SortStableFunc(snap.Subqueues, func(a, b backlogdriver.SubqueueState) int {
+		return cmp.Compare(a.Priority, b.Priority)
+	})
+	return snap
+}
+
+func (a backlogDriverAdapter) Changed() <-chan struct{} {
+	return a.c.driverC
+}
+
+func (a backlogDriverAdapter) Snapshot() backlogdriver.Snapshot {
+	return a.c.snapshot()
+}
+
+func (a backlogDriverAdapter) Discover(ctx context.Context, req backlogdriver.DiscoverRequest) (backlogdriver.DiscoverResult, error) {
+	return a.c.discover(ctx, req)
 }
 
 func (c *priBacklogManagerImpl) emitDiscoveryGauges() {
@@ -367,6 +436,7 @@ func (c *priBacklogManagerImpl) signalReaders(resp createTasksResponse) {
 	for subqueue, subqueueResp := range resp.bySubqueue {
 		subqueues[subqueue].signalNewTasks(subqueueResp)
 	}
+	c.signalDriver()
 }
 
 func (c *priBacklogManagerImpl) addSpooledTask(task *internalTask) error {
