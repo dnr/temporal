@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/clock"
@@ -85,6 +87,7 @@ import (
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
+	"go.temporal.io/server/service/matching/backlogdriver"
 	"go.temporal.io/server/service/matching/fc"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -1961,6 +1964,173 @@ func (s *matchingEngineSuite) TestAddThenConsumeActivities() {
 	expectedRange := int64((taskCount + 1) / rangeSize)
 	// Due to conflicts some ids are skipped and more real ranges are used.
 	s.LessOrEqual(expectedRange, s.taskManager.getQueueDataByKey(tlID).rangeID)
+}
+
+// setupTaskDiscovery enables task discovery on the test engine, with a fake concurrency
+// service with the given limits per key (keys not present don't exist, i.e. are unlimited).
+// limitersFor attaches per-task limiters to created tasks. Must be called before the task queue
+// is loaded.
+func (s *matchingEngineSuite) setupTaskDiscovery(
+	limits map[string]int32,
+	limitersFor func(*persistencespb.TaskInfo) []*taskqueuespb.LimiterRef,
+) *fakeConcurrencyService {
+	fcs := newFakeConcurrencyService(limits)
+	readiness := fc.NewReadiness(clock.NewRealTimeSource(), fcs, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	s.T().Cleanup(readiness.Stop)
+	s.matchingEngine.fcReadiness = readiness
+	s.matchingEngine.backlogDriverFactory = backlogdriver.NewSimpleDriver
+	s.v1TaskManager.discovery = true
+	s.v1TaskManager.limitersForTask = limitersFor
+
+	cfg := s.matchingEngine.config
+	cfg.GetTasksBatchSize = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(20)
+	cfg.GetTasksReloadAt = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(5)
+	cfg.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(200 * time.Millisecond)
+
+	s.mockHistoryClient.EXPECT().RecordActivityTaskStarted(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *historyservice.RecordActivityTaskStartedRequest, _ ...grpc.CallOption) (*historyservice.RecordActivityTaskStartedResponse, error) {
+			return &historyservice.RecordActivityTaskStartedResponse{
+				Attempt: 1,
+				ScheduledEvent: newActivityTaskScheduledEvent(req.ScheduledEventId, 0,
+					&commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId:             "activity",
+						ActivityType:           &commonpb.ActivityType{Name: "activity"},
+						ScheduleToCloseTimeout: durationpb.New(100 * time.Second),
+						StartToCloseTimeout:    durationpb.New(50 * time.Second),
+					}),
+				StartedTime: timestamp.TimeNowPtrUtc(),
+			}, nil
+		}).AnyTimes()
+	return fcs
+}
+
+func concurrencyLimiterRef(key string) []*taskqueuespb.LimiterRef {
+	return []*taskqueuespb.LimiterRef{{LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: key}}
+}
+
+func (s *matchingEngineSuite) addDiscoveryTestActivity(namespaceID string, taskQueue *taskqueuepb.TaskQueue, eventID int64, priority int32) {
+	_, _, err := s.matchingEngine.AddActivityTask(context.Background(), &matchingservice.AddActivityTaskRequest{
+		NamespaceId:            namespaceID,
+		Execution:              &commonpb.WorkflowExecution{RunId: uuid.NewString(), WorkflowId: "wf"},
+		ScheduledEventId:       eventID,
+		TaskQueue:              taskQueue,
+		ScheduleToStartTimeout: timestamp.DurationFromSeconds(100),
+		Priority:               &commonpb.Priority{PriorityKey: priority},
+	})
+	s.Require().NoError(err)
+}
+
+// pollDiscoveryTestActivities polls until it gets want tasks or times out, and returns the
+// scheduled event ids of the tasks it got, in order.
+func (s *matchingEngineSuite) pollDiscoveryTestActivities(namespaceID string, taskQueue *taskqueuepb.TaskQueue, want int, timeout time.Duration) []int64 {
+	var got []int64
+	deadline := time.Now().Add(timeout)
+	for len(got) < want && time.Now().Before(deadline) {
+		result, err := s.matchingEngine.PollActivityTaskQueue(context.Background(), &matchingservice.PollActivityTaskQueueRequest{
+			NamespaceId: namespaceID,
+			PollRequest: &workflowservice.PollActivityTaskQueueRequest{
+				TaskQueue: taskQueue,
+				Identity:  "nobody",
+			},
+		}, metrics.NoopMetricsHandler)
+		s.Require().NoError(err)
+		if len(result.GetTaskToken()) == 0 {
+			continue
+		}
+		token, err := s.matchingEngine.tokenSerializer.Deserialize(result.TaskToken)
+		s.Require().NoError(err)
+		got = append(got, token.GetScheduledEventId())
+	}
+	return got
+}
+
+// TestTaskDiscovery_FindsReadyTasksBehindBlockedHead checks that when the head of the backlog
+// is blocked by a per-task concurrency limiter, discovery finds ready tasks further back.
+func (s *matchingEngineSuite) TestTaskDiscovery_FindsReadyTasksBehindBlockedHead() {
+	if s.fairness {
+		s.T().Skip("discovery is only implemented for priority backlogs")
+	}
+	const blocked, ready = 100, 10
+	fcs := s.setupTaskDiscovery(map[string]int32{"blocked": 0}, func(t *persistencespb.TaskInfo) []*taskqueuespb.LimiterRef {
+		if t.GetScheduledEventId() < blocked {
+			return concurrencyLimiterRef("blocked")
+		}
+		return concurrencyLimiterRef(fmt.Sprintf("ready/%d", t.GetScheduledEventId()))
+	})
+
+	namespaceID := uuid.NewString()
+	taskQueue := &taskqueuepb.TaskQueue{Name: "discovery", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	for i := range int64(blocked + ready) {
+		s.addDiscoveryTestActivity(namespaceID, taskQueue, i, 0)
+	}
+
+	got := s.pollDiscoveryTestActivities(namespaceID, taskQueue, ready, 15*time.Second)
+	s.ElementsMatch([]int64{100, 101, 102, 103, 104, 105, 106, 107, 108, 109}, got)
+	// The ready limiters were unknown, discovery should have resolved them.
+	s.Positive(fcs.statusCalls.Load())
+
+	// Nothing else should be dispatched.
+	s.Empty(s.pollDiscoveryTestActivities(namespaceID, taskQueue, 1, 500*time.Millisecond))
+}
+
+// TestTaskDiscovery_PriorityFallback checks that discovery searches higher priority subqueues
+// first, and falls back to lower priorities once higher ones have nothing more ready.
+func (s *matchingEngineSuite) TestTaskDiscovery_PriorityFallback() {
+	if s.fairness {
+		s.T().Skip("discovery is only implemented for priority backlogs")
+	}
+	// Event ids: 1000+i for high priority, 5000+i for low priority. The first 40 of each are
+	// blocked, the next 3 are ready.
+	s.setupTaskDiscovery(map[string]int32{"blocked": 0}, func(t *persistencespb.TaskInfo) []*taskqueuespb.LimiterRef {
+		if t.GetScheduledEventId()%1000 < 40 {
+			return concurrencyLimiterRef("blocked")
+		}
+		return concurrencyLimiterRef(fmt.Sprintf("ready/%d", t.GetScheduledEventId()))
+	})
+
+	namespaceID := uuid.NewString()
+	taskQueue := &taskqueuepb.TaskQueue{Name: "discovery-pri", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	// add low priority first so its subqueue is loaded and blocked first
+	for i := range int64(43) {
+		s.addDiscoveryTestActivity(namespaceID, taskQueue, 5000+i, 5)
+	}
+	for i := range int64(43) {
+		s.addDiscoveryTestActivity(namespaceID, taskQueue, 1000+i, 1)
+	}
+
+	got := s.pollDiscoveryTestActivities(namespaceID, taskQueue, 6, 15*time.Second)
+	s.Require().Len(got, 6)
+	s.ElementsMatch([]int64{1040, 1041, 1042}, got[:3], "high priority ready tasks should come first")
+	s.ElementsMatch([]int64{5040, 5041, 5042}, got[3:])
+}
+
+// TestTaskDiscovery_Unsupported checks that discovery turns itself off if the store doesn't
+// support it.
+func (s *matchingEngineSuite) TestTaskDiscovery_Unsupported() {
+	if s.fairness {
+		s.T().Skip("discovery is only implemented for priority backlogs")
+	}
+	s.setupTaskDiscovery(map[string]int32{"blocked": 0}, func(t *persistencespb.TaskInfo) []*taskqueuespb.LimiterRef {
+		if t.GetScheduledEventId() < 40 {
+			return concurrencyLimiterRef("blocked")
+		}
+		return nil
+	})
+	s.v1TaskManager.discovery = false
+
+	namespaceID := uuid.NewString()
+	taskQueue := &taskqueuepb.TaskQueue{Name: "discovery-unsupported", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	for i := range int64(43) {
+		s.addDiscoveryTestActivity(namespaceID, taskQueue, i, 0)
+	}
+
+	// The ready tasks are behind a full blocked head, so we can't get them.
+	s.Empty(s.pollDiscoveryTestActivities(namespaceID, taskQueue, 1, 2*time.Second))
+
+	ptq := newUnversionedRootQueueKey(namespaceID, taskQueue.Name, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	blm, ok := s.getPhysicalTaskQueueManagerImplFromKey(ptq).backlogMgr.(*priBacklogManagerImpl)
+	s.Require().True(ok)
+	s.True(blm.discoveryUnsupported.Load())
 }
 
 // TODO: this unit test does not seem to belong to matchingEngine, move it to the right place
@@ -5779,6 +5949,11 @@ type testTaskManager struct {
 
 	faultInjection map[string]float32 // "op:error" -> fraction of time
 	delayInjection time.Duration
+
+	// discovery enables BestEffortDeleteTask and Search
+	discovery bool
+	// limitersForTask, if set, is called on each created task to attach per-task limiters
+	limitersForTask func(*persistencespb.TaskInfo) []*taskqueuespb.LimiterRef
 }
 
 type dbTaskQueueKey struct {
@@ -5845,6 +6020,8 @@ type testQueueData struct {
 	info     *persistencespb.TaskQueueInfo
 	tasks    treemap.Map
 	userData *persistencespb.VersionedTaskQueueUserData
+	// subqueue of each task (by task id), missing means subqueue 0
+	subqueueOf map[int64]int
 
 	testQueuePersistenceStats
 }
@@ -5860,7 +6037,7 @@ type testQueuePersistenceStats struct {
 }
 
 func newTestQueueData() *testQueueData {
-	return &testQueueData{tasks: *newFairLevelTreeMap()}
+	return &testQueueData{tasks: *newFairLevelTreeMap(), subqueueOf: make(map[int64]int)}
 }
 
 func (q *testQueueData) String() string {
@@ -6017,8 +6194,9 @@ func (m *testTaskManager) CompleteTasksLessThan(
 				tlm.tasks.Remove(level)
 			}
 		} else {
-			if level.id < request.ExclusiveMaxTaskID {
+			if level.id < request.ExclusiveMaxTaskID && tlm.subqueueOf[level.id] == request.Subqueue {
 				tlm.tasks.Remove(level)
+				delete(tlm.subqueueOf, level.id)
 			}
 		}
 	}
@@ -6124,8 +6302,16 @@ func (m *testTaskManager) CreateTasks(
 	}
 
 	// Then insert all tasks if no errors
-	for _, task := range request.Tasks {
+	for i, task := range request.Tasks {
+		if m.limitersForTask != nil {
+			// Note this modifies the task in place, so that tasks added directly to the
+			// matcher after writing see the same limiters.
+			task.Data.Limiters = m.limitersForTask(task.Data)
+		}
 		tlm.tasks.Put(fairLevelFromAllocatedTask(task), common.CloneProto(task))
+		if i < len(request.Subqueues) {
+			tlm.subqueueOf[task.TaskId] = request.Subqueues[i]
+		}
 		tlm.createTaskCount++
 	}
 	tlm.createTaskBatchCount++
@@ -6180,6 +6366,9 @@ func (m *testTaskManager) GetTasks(
 			if level.id >= request.ExclusiveMaxTaskID {
 				break
 			}
+		}
+		if tlm.subqueueOf[level.id] != request.Subqueue {
+			continue
 		}
 		tasks = append(tasks, it.Value().(*persistencespb.AllocatedTaskInfo))
 	}
@@ -6246,11 +6435,78 @@ func (m *testTaskManager) String() string {
 	return out.String()
 }
 
-func (m *testTaskManager) BestEffortDeleteTask(context.Context, *persistence.BestEffortDeleteTaskRequest) {
+func (m *testTaskManager) BestEffortDeleteTask(_ context.Context, request *persistence.BestEffortDeleteTaskRequest) {
+	if !m.discovery {
+		return
+	}
+	tlm := m.getQueueData(request.TaskQueue, request.NamespaceID, request.TaskType)
+	tlm.Lock()
+	defer tlm.Unlock()
+	level := fairLevel{pass: request.Pass, id: request.TaskID}
+	tlm.tasks.Remove(level)
+	delete(tlm.subqueueOf, request.TaskID)
 }
 
-func (m *testTaskManager) Search(context.Context, *persistence.SearchTasksRequest) (*persistence.SearchTasksResponse, error) {
-	return nil, serviceerror.NewUnimplemented("not implemented")
+// Search implements a simple linear version of task discovery search.
+func (m *testTaskManager) Search(ctx context.Context, request *persistence.SearchTasksRequest) (*persistence.SearchTasksResponse, error) {
+	if !m.discovery || m.fairness {
+		return nil, serviceerror.NewUnimplemented("not implemented")
+	}
+
+	tlm := m.getQueueData(request.TaskQueue, request.NamespaceID, request.TaskType)
+	tlm.Lock()
+	var candidates []*persistencespb.AllocatedTaskInfo
+	it := tlm.tasks.Iterator()
+	for it.Next() {
+		level := it.Key().(fairLevel)
+		if level.id < request.InclusiveMinTaskID || tlm.subqueueOf[level.id] != request.Subqueue {
+			continue
+		}
+		if _, found := slices.BinarySearch(request.ExcludeTaskIDs, level.id); found {
+			continue
+		}
+		candidates = append(candidates, it.Value().(*persistencespb.AllocatedTaskInfo))
+	}
+	tlm.Unlock()
+
+	type limKey struct {
+		tp  enumsspb.LimiterType
+		key string
+	}
+	statuses := make(map[limKey]*persistence.LimiterStatus)
+	var tasks []*persistencespb.AllocatedTaskInfo
+	excludedOnGuess := false
+	for _, t := range candidates {
+		if len(tasks) >= request.PageSize {
+			return &persistence.SearchTasksResponse{Tasks: tasks, Coverage: persistence.SearchCoveragePageFull}, nil
+		}
+		include := true
+		for _, ref := range t.GetData().GetLimiters() {
+			k := limKey{tp: ref.GetLimiterType(), key: ref.GetKey()}
+			st, ok := statuses[k]
+			if !ok {
+				status := request.Query.LimiterStatus(ctx, k.tp, k.key)
+				st = &status
+				statuses[k] = st
+			}
+			if st.Tokens <= 0 {
+				include = false
+				excludedOnGuess = excludedOnGuess || !st.Definite
+			}
+		}
+		if !include {
+			continue
+		}
+		for _, ref := range t.GetData().GetLimiters() {
+			statuses[limKey{tp: ref.GetLimiterType(), key: ref.GetKey()}].Tokens--
+		}
+		tasks = append(tasks, t)
+	}
+	coverage := persistence.SearchCoverageComplete
+	if excludedOnGuess {
+		coverage = persistence.SearchCoverageIncomplete
+	}
+	return &persistence.SearchTasksResponse{Tasks: tasks, Coverage: coverage}, nil
 }
 
 // GetTaskQueueData implements persistence.TaskManager
@@ -9001,5 +9257,107 @@ func (s *matchingEngineSuite) TestSingleSessionWorkflowAdmissionUsesRequestConte
 				require.NotSame(t, pm, current)
 			}
 		})
+	}
+}
+
+// fakeConcurrencyService is a simple in-memory ConcurrencyService. Keys in limits have that
+// many slots, other keys don't exist (Status returns NotFound) and are unlimited.
+type fakeConcurrencyService struct {
+	fcpb.ConcurrencyServiceClient
+
+	statusCalls atomic.Int32
+
+	lock   sync.Mutex
+	limits map[string]int32
+	slots  map[string]map[string]struct{}
+}
+
+const fakeUnlimitedSlots = 1000
+
+func newFakeConcurrencyService(limits map[string]int32) *fakeConcurrencyService {
+	return &fakeConcurrencyService{
+		limits: limits,
+		slots:  make(map[string]map[string]struct{}),
+	}
+}
+
+// call with lock held
+func (f *fakeConcurrencyService) availableLocked(key string) (int32, bool) {
+	limit, ok := f.limits[key]
+	if !ok {
+		return fakeUnlimitedSlots, false
+	}
+	return max(0, limit-int32(len(f.slots[key]))), true
+}
+
+func (f *fakeConcurrencyService) Batch(
+	_ context.Context,
+	req *fcpb.ConcurrencyServiceBatchRequest,
+	_ ...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+
+	slots := f.slots[req.GetKey()]
+	if slots == nil {
+		slots = make(map[string]struct{})
+		f.slots[req.GetKey()] = slots
+	}
+	res := &fcpb.ConcurrencyServiceBatchResponse{}
+	for _, id := range req.GetReleaseSlots() {
+		delete(slots, id)
+	}
+	for _, id := range req.GetCancelReservationSlots() {
+		delete(slots, id)
+	}
+	for _, id := range req.GetCommitSlots() {
+		_, ok := slots[id]
+		res.CommitSuccess = append(res.CommitSuccess, ok)
+	}
+	for _, id := range req.GetReserveSlots() {
+		_, exists := slots[id]
+		avail, _ := f.availableLocked(req.GetKey())
+		ok := exists || avail > 0
+		if ok {
+			slots[id] = struct{}{}
+		}
+		res.ReserveSuccess = append(res.ReserveSuccess, ok)
+	}
+	res.AvailableSlotsHint, _ = f.availableLocked(req.GetKey())
+	return res, nil
+}
+
+func (f *fakeConcurrencyService) Status(
+	_ context.Context,
+	req *fcpb.ConcurrencyServiceStatusRequest,
+	_ ...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceStatusResponse, error) {
+	f.statusCalls.Add(1)
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	avail, exists := f.availableLocked(req.GetKey())
+	if !exists {
+		return nil, serviceerror.NewNotFound("limiter not found")
+	}
+	return &fcpb.ConcurrencyServiceStatusResponse{AvailableSlots: avail}, nil
+}
+
+func (f *fakeConcurrencyService) Wait(
+	ctx context.Context,
+	req *fcpb.ConcurrencyServiceWaitRequest,
+	_ ...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceWaitResponse, error) {
+	for {
+		f.lock.Lock()
+		avail, _ := f.availableLocked(req.GetKey())
+		f.lock.Unlock()
+		if avail > 0 {
+			return &fcpb.ConcurrencyServiceWaitResponse{Generation: req.GetGeneration(), WakeTokens: avail}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return &fcpb.ConcurrencyServiceWaitResponse{Generation: req.GetGeneration()}, nil
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
