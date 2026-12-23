@@ -52,6 +52,14 @@ type (
 		readLevel        int64 // Maximum TaskID inserted into outstandingTasks
 		ackLevel         int64 // Maximum TaskID below which all tasks are acked
 
+		// Non-head tasks: tasks loaded by discovery, with TaskID > readLevel. These are not in
+		// outstandingTasks and don't count in loadedTasks, so they don't interact with ack
+		// level. When readLevel advances past one that's still loaded, it's moved into
+		// outstandingTasks (see absorbNonHeadLocked). When one completes while still non-head,
+		// we rely on the store's best-effort delete to filter it from future reads, so we don't
+		// need to remember it.
+		nonHead btree.Map[int64, struct{}]
+
 		// gc state
 		inGC       bool
 		gcAckLevel int64     // last ack level GCed
@@ -142,6 +150,13 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 	defer tr.lock.Unlock()
 
 	tr.backlogAge.record(task.event.Data.CreateTime, -1)
+
+	if _, ok := tr.nonHead.Delete(task.event.TaskId); ok {
+		// Completed a non-head task. It doesn't affect ack level, but it does reduce the
+		// backlog count.
+		tr.backlogMgr.db.updateAckLevelAndBacklogStats(tr.subqueue, tr.ackLevel, -1, tr.backlogAge.oldestTime())
+		return
+	}
 
 	numAcked := tr.ackTaskLocked(task.event.TaskId)
 
@@ -273,9 +288,14 @@ func (tr *priTaskReader) processTaskBatch(tasks []*persistencespb.AllocatedTaskI
 
 	tasks = slices.DeleteFunc(tasks, func(t *persistencespb.AllocatedTaskInfo) bool {
 		tr.readLevel = max(tr.readLevel, t.TaskId)
+		if _, ok := tr.nonHead.Get(t.TaskId); ok {
+			// already loaded by discovery, absorbNonHeadLocked will move it to the head
+			return true
+		}
 		return tr.shouldDropTaskOnRead(t)
 	})
 
+	tr.absorbNonHeadLocked()
 	tr.recordNewTasksLocked(tasks)
 
 	tr.lock.Unlock()
@@ -437,6 +457,7 @@ func (tr *priTaskReader) signalNewTasks(resp subqueueCreateTasksResponse) {
 
 	tr.readLevel = resp.maxReadLevelAfter
 
+	tr.absorbNonHeadLocked()
 	tr.recordNewTasksLocked(resp.tasks)
 
 	tr.lock.Unlock()
@@ -483,17 +504,49 @@ func (tr *priTaskReader) TryToDiscover(query persistence.SearchTasksQuery) error
 		return err
 	}
 
-	// these tasks do not interact with read level so do not use processTaskBatch
-	// FIXME: should we mark them as non-head tasks here?
-	tasks := res.Tasks
-
 	tr.lock.Lock()
-	tasks = slices.DeleteFunc(tasks, tr.shouldDropTaskOnRead)
-	tr.recordNewTasksLocked(tasks)
+	tasks := slices.DeleteFunc(res.Tasks, tr.shouldDropDiscoveredTaskLocked)
+	tr.recordNonHeadTasksLocked(tasks)
 	tr.lock.Unlock()
 
 	tr.addNewTasks(tasks)
 	return nil
+}
+
+// shouldDropDiscoveredTaskLocked returns true if a task returned from discovery should not be
+// loaded: either sequential reading has already passed it (so it's either loaded, acked, or
+// was dropped), or it's already loaded as a non-head task.
+func (tr *priTaskReader) shouldDropDiscoveredTaskLocked(t *persistencespb.AllocatedTaskInfo) bool {
+	if t.TaskId <= tr.readLevel {
+		return true
+	}
+	if _, ok := tr.nonHead.Get(t.TaskId); ok {
+		return true
+	}
+	// Leave expired tasks for sequential reading to drop.
+	return IsTaskExpired(t)
+}
+
+// recordNonHeadTasksLocked is like recordNewTasksLocked for tasks loaded by discovery.
+func (tr *priTaskReader) recordNonHeadTasksLocked(tasks []*persistencespb.AllocatedTaskInfo) {
+	for _, t := range tasks {
+		tr.nonHead.Set(t.TaskId, struct{}{})
+		tr.backlogAge.record(t.Data.CreateTime, 1)
+	}
+}
+
+// absorbNonHeadLocked moves non-head tasks that readLevel has advanced past into
+// outstandingTasks, so that the ack level can't advance past them until they complete.
+func (tr *priTaskReader) absorbNonHeadLocked() {
+	for {
+		id, _, ok := tr.nonHead.Min()
+		if !ok || id > tr.readLevel {
+			return
+		}
+		tr.nonHead.PopMin()
+		tr.outstandingTasks.Set(id, false)
+		tr.loadedTasks++
+	}
 }
 
 func (tr *priTaskReader) bestEffortDelete(taskID int64) {
@@ -576,8 +629,12 @@ func (tr *priTaskReader) setReadLevelAfterGap(newReadLevel int64) {
 		tr.SignalTaskLoading()
 		return
 	}
+	tr.readLevel = newReadLevel
+	// There shouldn't be any loaded non-head tasks in the gap (the read would have returned
+	// them), but be defensive.
+	tr.absorbNonHeadLocked()
 	if tr.outstandingTasks.Len() == 0 {
-		// The scan found no tasks in (tr.readLevel, newReadLevel]. The stale-read guard above
+		// The scan found no tasks up to newReadLevel. The stale-read guard above
 		// handles signalNewTasks advancing readLevel during that scan. Tasks through readLevel
 		// are already acked, expired, or in outstandingTasks, so an empty map means everything
 		// through newReadLevel can be acknowledged. This also advances idle queues over gaps
@@ -588,7 +645,6 @@ func (tr *priTaskReader) setReadLevelAfterGap(newReadLevel int64) {
 		// future. This also lets the approximate backlog count reset if we've reached max read level.
 		tr.backlogMgr.db.updateAckLevelAndBacklogStats(tr.subqueue, tr.ackLevel, 0, tr.backlogAge.oldestTime())
 	}
-	tr.readLevel = newReadLevel
 }
 
 func (tr *priTaskReader) getLevels() (readLevel, ackLevel int64) {
