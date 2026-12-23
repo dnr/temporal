@@ -32,8 +32,9 @@ type (
 		NamespaceID string
 		TaskQueue   string
 		TaskType    enumspb.TaskQueueType
-		Subqueue    int
-		PageSize    int
+		// TODO(fcidx): consider requesting multiple subqueues at once
+		Subqueue int
+		PageSize int
 		// This request is only valid for non-fair task manager for now, so bound by task id
 		// only, not pass.
 		InclusiveMinTaskID int64
@@ -42,6 +43,10 @@ type (
 	}
 
 	SearchTasksQuery interface {
+		// LimiterStatus returns the cached status for the requested limiter, which may be
+		// ready, blocked, or unknown. The limiter is considered in the NamespaceID in the
+		// SearchTasksRequest that this query is inside.
+		// TODO(fcidx): add batch query interface
 		LimiterStatus(tp enumsspb.LimiterType, key string) LimiterReadiness
 	}
 
@@ -58,6 +63,7 @@ type (
 	// pass calls through.
 	DiscoveryTaskStore interface {
 		BestEffortDeleteTask(ctx context.Context, request *BestEffortDeleteTaskRequest)
+		// Note that Search may return partial results on error, i.e. not full page size.
 		Search(ctx context.Context, request *SearchTasksRequest) (*InternalSearchTasksResponse, error)
 	}
 )
