@@ -7,8 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/emirpasic/gods/maps/treemap"
-	godsutils "github.com/emirpasic/gods/utils"
+	"github.com/tidwall/btree"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
@@ -48,7 +47,7 @@ type (
 		addRetries *semaphore.Weighted
 
 		// ack manager state
-		outstandingTasks *treemap.Map // TaskID->acked
+		outstandingTasks btree.Map[int64, bool] // TaskID->acked
 		loadedTasks      int
 		readLevel        int64 // Maximum TaskID inserted into outstandingTasks
 		ackLevel         int64 // Maximum TaskID below which all tasks are acked
@@ -83,9 +82,8 @@ func newPriTaskReader(
 		addRetries: semaphore.NewWeighted(concurrentAddRetries),
 
 		// ack manager
-		outstandingTasks: treemap.NewWith(godsutils.Int64Comparator),
-		readLevel:        initialAckLevel,
-		ackLevel:         initialAckLevel,
+		readLevel: initialAckLevel,
+		ackLevel:  initialAckLevel,
 
 		// gc state
 		lastGCTime: time.Now(),
@@ -293,7 +291,7 @@ func (tr *priTaskReader) recordNewTasksLocked(tasks []*persistencespb.AllocatedT
 	// After we get to this point, we must eventually call task.finish or
 	// task.finishForwarded, which will call tr.completeTask.
 	for _, t := range tasks {
-		tr.outstandingTasks.Put(t.TaskId, false)
+		tr.outstandingTasks.Set(t.TaskId, false)
 		tr.loadedTasks++
 		tr.backlogAge.record(t.Data.CreateTime, 1)
 	}
@@ -522,7 +520,7 @@ func (tr *priTaskReader) getLoadedTasks() int {
 // isDrained returns true if this subqueue has been fully drained:
 // - We've read to the end of the queue (readLevel >= maxReadLevel)
 // - No tasks are outstanding (in flight)
-// Note: outstandingTasks.Empty() implies loadedTasks == 0
+// Note: outstandingTasks.Len() == 0 implies loadedTasks == 0
 func (tr *priTaskReader) isDrained() bool {
 	tr.lock.Lock()
 	defer tr.lock.Unlock()
@@ -530,7 +528,7 @@ func (tr *priTaskReader) isDrained() bool {
 }
 
 func (tr *priTaskReader) isDrainedLocked() bool {
-	return tr.outstandingTasks.Empty() && tr.readLevel >= tr.backlogMgr.db.GetMaxReadLevel(tr.subqueue)
+	return tr.outstandingTasks.Len() == 0 && tr.readLevel >= tr.backlogMgr.db.GetMaxReadLevel(tr.subqueue)
 }
 
 func (tr *priTaskReader) ackTaskLocked(taskId int64) int64 {
@@ -538,22 +536,22 @@ func (tr *priTaskReader) ackTaskLocked(taskId int64) int64 {
 	if !softassert.That(tr.logger, found, "completed task not found in oustandingTasks") {
 		return 0
 	}
-	if !softassert.That(tr.logger, !wasAlreadyAcked.(bool), "completed task was already acked") {
+	if !softassert.That(tr.logger, !wasAlreadyAcked, "completed task was already acked") {
 		return 0
 	}
 
-	tr.outstandingTasks.Put(taskId, true)
+	tr.outstandingTasks.Set(taskId, true)
 	tr.loadedTasks--
 
 	// Adjust the ack level as far as we can
 	var numAcked int64
 	for {
-		minId, acked := tr.outstandingTasks.Min()
-		if minId == nil || !acked.(bool) {
+		minId, acked, ok := tr.outstandingTasks.Min()
+		if !ok || !acked {
 			break
 		}
-		tr.ackLevel = minId.(int64) // nolint:revive
-		tr.outstandingTasks.Remove(minId)
+		tr.ackLevel = minId
+		tr.outstandingTasks.PopMin()
 		numAcked += 1
 	}
 
@@ -579,7 +577,7 @@ func (tr *priTaskReader) setReadLevelAfterGap(newReadLevel int64) {
 		tr.SignalTaskLoading()
 		return
 	}
-	if tr.outstandingTasks.Empty() {
+	if tr.outstandingTasks.Len() == 0 {
 		// The scan found no tasks in (tr.readLevel, newReadLevel]. The stale-read guard above
 		// handles signalNewTasks advancing readLevel during that scan. Tasks through readLevel
 		// are already acked, expired, or in outstandingTasks, so an empty map means everything
