@@ -109,7 +109,6 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		s.logger,
 		s.metricsHandler,
 		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false)),
-		func(syncMatchOutcome) {}, // onBlocked
 		func() {},                 // markAlive
 		func() string { return "workflow" },
 		func(string) error { return nil },
@@ -376,7 +375,6 @@ func (s *PriMatcherSuite) TestForwardTaskAppliesLimiterHints() {
 			s.logger,
 			metrics.NoopMetricsHandler,
 			fcManager,
-			func(syncMatchOutcome) {},
 			func() {},
 			func() string { return "workflow" },
 			func(string) error { return nil },
@@ -1107,7 +1105,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		tm := newPriTaskMatcher(
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(childPartition, userDataManager, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
+			newFCManager(childPartition, userDataManager, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func() {},
 			func() string { return "workflow" }, func(string) error { return nil },
 		)
 		tm.Start()
@@ -1180,7 +1178,7 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		manager.Start()
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(child, userDataManager, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
+			newFCManager(child, userDataManager, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func() {},
 			func() string { return "workflow" }, func(string) error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)
@@ -1248,7 +1246,7 @@ func (s *PriMatcherSuite) TestSingleSessionStickyPollSkipsPriorityForwarder() {
 		})
 		synctest.Wait()
 		tm.data.lock.Lock()
-		forwarders := tm.data.tasks.Len()
+		forwarders := tm.data.tasks.TotalLen()
 		tm.data.lock.Unlock()
 		require.Equal(t, 1, forwarders, "the backlog advertisement must create a waiting forwarder")
 

@@ -39,7 +39,6 @@ type MatcherDataSuite struct {
 	fcr *fc.Readiness
 	fcm *fcManager
 
-	rateLimitedCount atomic.Int32
 }
 
 func TestMatcherDataSuite(t *testing.T) {
@@ -60,7 +59,6 @@ func (s *MatcherDataSuite) SetupTest() {
 	userDataManager := &mockUserDataManager{}
 	rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 	rateLimitManager.Start()
-	s.rateLimitedCount.Store(0)
 	s.fcr = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	s.fcm = newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimitManager, s.fcr, dynamicconfig.GetBoolPropertyFn(false))
 	s.md = newMatcherData(
@@ -69,7 +67,6 @@ func (s *MatcherDataSuite) SetupTest() {
 		s.ts,
 		true,
 		s.fcm,
-		func(syncMatchOutcome) { s.rateLimitedCount.Add(1) },
 	)
 }
 
@@ -164,7 +161,7 @@ func (s *MatcherDataSuite) waitForTasks(n int) {
 	s.Eventually(func() bool {
 		s.md.lock.Lock()
 		defer s.md.lock.Unlock()
-		return s.md.tasks.Len() >= n
+		return s.md.tasks.TotalLen() >= n
 	}, time.Second, time.Millisecond)
 }
 
@@ -261,8 +258,6 @@ func (s *MatcherDataSuite) TestSyncMatchRateLimitedIncrementsStats() {
 	s.waitForPollers(1)
 	s.Equal(syncMatchSuccess, s.md.MatchTaskImmediately(s.newSyncTask(nil)))
 
-	s.Equal(int32(0), s.rateLimitedCount.Load())
-
 	// Add another waiting poller.
 	go func() {
 		poller := &waitingPoller{startTime: s.now()}
@@ -273,8 +268,6 @@ func (s *MatcherDataSuite) TestSyncMatchRateLimitedIncrementsStats() {
 	// Sync match should be rate limited and callback should fire.
 	t := s.newSyncTask(nil)
 	s.Equal(syncMatchRateLimited, s.md.MatchTaskImmediately(t))
-
-	s.Positive(s.rateLimitedCount.Load())
 }
 
 func (s *MatcherDataSuite) TestBacklogRateLimitedIncrementsStats() {
@@ -289,15 +282,12 @@ func (s *MatcherDataSuite) TestBacklogRateLimitedIncrementsStats() {
 	s.Require().NotNil(res)
 	s.Equal(t1, res.task)
 
-	s.Equal(int32(0), s.rateLimitedCount.Load())
-
 	// Enqueue another backlog task.
 	s.Require().NoError(s.md.EnqueueTaskNoWait(s.newBacklogTask(2, 0, nil)))
 
 	// Poller arrives — findAndWakeMatches should hit the rate limiter.
 	s.Nil(s.pollImmediately(nil))
-
-	s.Positive(s.rateLimitedCount.Load())
+	s.Equal(1, s.md.BlockedStats().rateLimited)
 }
 
 func (s *MatcherDataSuite) TestMatchTaskImmediatelyDisabledBacklog() {
@@ -1118,7 +1108,7 @@ func (s *MatcherDataSuite) TestFindMatch() {
 
 			// Call findMatch
 			s.md.lock.Lock()
-			foundTask, foundPoller, _ := s.md.findMatch(tc.allowForwarding)
+			foundTask, foundPoller := s.md.findMatch(tc.allowForwarding)
 			s.md.lock.Unlock()
 
 			if tc.shouldMatch {
@@ -1183,7 +1173,6 @@ func FuzzMatcherData(f *testing.F) {
 			ts,
 			true,
 			newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)),
-			func(syncMatchOutcome) {},
 		)
 
 		next := func() int {

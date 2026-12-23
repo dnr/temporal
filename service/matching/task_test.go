@@ -75,11 +75,13 @@ func newTaskWithRateLimitToken(t *testing.T) (*internalTask, func() bool) {
 		}},
 	}
 	task.fcTx = readiness.NewTx("namespace", task, nil)
-	require.NoError(t, task.fcTx.Check())
+	_, err := task.fcTx.Check()
+	require.NoError(t, err)
 	return task, func() bool {
 		tx := readiness.NewTx("namespace", task, nil)
 		defer tx.Rollback(context.Background())
-		return tx.Check() == nil
+		_, err := tx.Check()
+		return err == nil
 	}
 }
 

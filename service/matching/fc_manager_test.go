@@ -46,7 +46,7 @@ func testPollForwarderBypassesFlowControl(t *testing.T, kind pollForwarderType) 
 	// Pause local dispatch.
 	rateLimit := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(0, 0)}
 	manager := newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness, dynamicconfig.GetBoolPropertyFn(false))
-	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
+	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager)
 	t.Cleanup(data.Stop)
 
 	task := newPollForwarderTask(pollForwarderPriority, kind)
@@ -145,14 +145,16 @@ func TestEagerDispatchConsumesRateTokenForRegularDispatch(t *testing.T) {
 	manager, task := newTaskWithSharedDispatchRate(t)
 
 	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1))
-	require.ErrorIs(t, manager.TaskReady(task, nil), fc.ErrLocalLimiterBlocked)
+	_, err := manager.TaskReady(task, nil)
+	require.ErrorIs(t, err, fc.ErrLocalLimiterBlocked)
 }
 
 func TestRegularDispatchConsumesRateTokenForEagerDispatch(t *testing.T) {
 	t.Parallel()
 	manager, task := newTaskWithSharedDispatchRate(t)
 
-	require.NoError(t, manager.TaskReady(task, nil))
+	_, err := manager.TaskReady(task, nil)
+	require.NoError(t, err)
 	task.fcTx.Close()
 	require.Zero(t, manager.grantEagerTokens(nil, 1))
 }

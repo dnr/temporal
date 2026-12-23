@@ -1662,7 +1662,7 @@ func (s *matchingEngineSuite) TestQueryWorkflowAssignedStickyWithoutPollers() {
 				data := &pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).matcher.data
 				data.lock.Lock()
 				defer data.lock.Unlock()
-				require.Equal(t, 1, data.tasks.Len())
+				require.Equal(t, 1, data.tasks.TotalLen())
 			}, awaitQuickly)
 			require.False(t, queryResult.Ready())
 
@@ -8724,7 +8724,7 @@ func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
 				data := &current.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).matcher.data
 				data.lock.Lock()
 				defer data.lock.Unlock()
-				require.Equal(t, 1, data.tasks.Len())
+				require.Equal(t, 1, data.tasks.TotalLen())
 			}, awaitQuickly)
 			require.False(t, queryResult.Ready())
 
