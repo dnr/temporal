@@ -18,7 +18,20 @@ const (
 	simpleMaxNonHead = 1000
 	// simpleExhaustedRetry is how long to wait before searching a subqueue again after a
 	// search covered all candidates and found nothing (unless something changes sooner).
-	simpleExhaustedRetry = 5 * time.Second
+	//
+	// TODO(fcidx): This matters a lot more than it looks. While new tasks are arriving, each
+	// write changes MaxReadLevel and ends the exhausted state, so we search often. But once
+	// the backlog is draining (no new tasks), nothing else wakes us when limiters free up:
+	// matching only hears about releases (via readiness Wait) for limiters that have tasks
+	// blocked in memory, and the ready tasks in the rest of the backlog use other limiters.
+	// Completions of non-head tasks help a little (see exhaustedState.nonHead), but those are
+	// counted at dispatch, not when the task finishes on the worker and releases its slot. So
+	// while draining, this timeout alone paces dispatch of the eligible part of the backlog:
+	// the demo showed throughput dropping to waves every 5s with the old value. 1s is better
+	// but still arbitrary. This should probably be dynamic: e.g. based on observed task
+	// durations or release rates, backing off only while searches keep finding nothing, or
+	// using a cheap signal from the concurrency service for limiters we've excluded.
+	simpleExhaustedRetry = time.Second
 	// simpleErrorBackoff is how long to wait after a search error.
 	simpleErrorBackoff = time.Second
 )
@@ -50,6 +63,7 @@ type (
 		until        time.Time
 		maxReadLevel int64
 		blocked      int
+		nonHead      int
 	}
 )
 
@@ -97,6 +111,7 @@ func (d *simpleDriver) Run(ctx context.Context, b Backlog) {
 				until:        time.Now().Add(simpleErrorBackoff),
 				maxReadLevel: sq.MaxReadLevel,
 				blocked:      sq.Blocked,
+				nonHead:      sq.NonHead,
 			}
 		case res.Found > 0:
 			delete(d.exhausted, sq.ID)
@@ -110,6 +125,7 @@ func (d *simpleDriver) Run(ctx context.Context, b Backlog) {
 				until:        time.Now().Add(simpleExhaustedRetry),
 				maxReadLevel: sq.MaxReadLevel,
 				blocked:      sq.Blocked,
+				nonHead:      sq.NonHead,
 			}
 		}
 	}
@@ -139,7 +155,10 @@ func (d *simpleDriver) pick(snap Snapshot, now time.Time) (SubqueueState, bool) 
 			continue
 		}
 		if ex, ok := d.exhausted[sq.ID]; ok {
-			if now.Before(ex.until) && sq.MaxReadLevel == ex.maxReadLevel && sq.Blocked >= ex.blocked {
+			// Retry early if anything changed that might make more tasks ready or findable: new
+			// tasks, fewer blocked tasks, or non-head tasks dispatched (see simpleExhaustedRetry).
+			if now.Before(ex.until) && sq.MaxReadLevel == ex.maxReadLevel && sq.Blocked >= ex.blocked &&
+				sq.NonHead >= ex.nonHead {
 				continue
 			}
 			delete(d.exhausted, sq.ID)
