@@ -52,10 +52,11 @@ type testCallback struct {
 	onReady func()
 }
 
-func (cb *testCallback) OnReady(LimiterKey, int) {
+func (cb *testCallback) OnReady(LimiterKey, int) bool {
 	if cb.onReady != nil {
 		cb.onReady()
 	}
+	return false
 }
 
 func (s *readinessSuite) newLimiter(r *Readiness, ns namespace.ID) *testLimiter {

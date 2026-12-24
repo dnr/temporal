@@ -52,5 +52,9 @@ type fcTask interface {
 // Note: because of how we store callbacks, the concrete type implementing ReadinessCallback
 // _must_ be a pointer type. Currently it's always *matcherData (except in tests).
 type ReadinessCallback interface {
-	OnReady(LimiterKey, int)
+	// OnReady is called when a limiter the callback was waiting on may have room for num more
+	// tasks. Readiness drops the callback's registration on that limiter before calling it. It
+	// should return true if it still has tasks waiting on that limiter: then readiness
+	// registers it again (with the same wake priority), so it'll be woken again later.
+	OnReady(key LimiterKey, num int) (stillWaiting bool)
 }

@@ -116,6 +116,10 @@ type (
 		cb  ReadinessCallback
 		key LimiterKey
 		num int
+		// to re-register the callback if it's still waiting (limiter is pinned until then)
+		rs      *readinessShard
+		limiter limiterState
+		pri     wakePriority
 	}
 	deferedNotify []notifyEntry
 
@@ -246,10 +250,12 @@ func (rs *readinessShard) syncLimiterLocked(limiter limiterState, toNotify *defe
 		// note: clone slice before iterating over it, removeEdgeLocked may modify slices
 		for _, fEnt := range slices.Clone(fEnts[:woke]) {
 			rs.removeEdgeLocked(limiter, fEnt.cb)
+			// pin until after notify, so we can re-add the edge if the callback asks
+			rs.pinLocked(limiter)
 			// TODO(fc): Using "woke" for num here is over-waking: we're waking that many
 			//  on each waiting partition instead of that many total. This will require some
 			// refactoring to fix, but it's okay for now.
-			toNotify.add(fEnt.cb, key, woke)
+			toNotify.add(notifyEntry{cb: fEnt.cb, key: key, num: woke, rs: rs, limiter: limiter, pri: fEnt.pri})
 		}
 	}
 
@@ -348,7 +354,15 @@ func (dn *deferedNotify) notify(mode notifyMode) {
 	}
 	call := func() {
 		for _, ent := range ents {
-			ent.cb.OnReady(ent.key, ent.num)
+			if ent.cb.OnReady(ent.key, ent.num) {
+				// still waiting: register again. (If it's already registered again, e.g.
+				// because a task it re-checked was blocked, this keeps the better priority.)
+				_ = ent.rs.update(ent.limiter, notifyAsync, func() error {
+					ent.rs.addEdgeLocked(ent.limiter, ent.cb, ent.pri)
+					return nil
+				})
+			}
+			ent.rs.unpin(ent.limiter)
 		}
 	}
 	if mode == notifySync {
@@ -358,8 +372,8 @@ func (dn *deferedNotify) notify(mode notifyMode) {
 	}
 }
 
-func (dn *deferedNotify) add(cb ReadinessCallback, key LimiterKey, num int) {
-	*dn = append(*dn, notifyEntry{cb, key, num})
+func (dn *deferedNotify) add(ent notifyEntry) {
+	*dn = append(*dn, ent)
 }
 
 func fwdMapEntryCmp(a, b fwdMapEntry) int {

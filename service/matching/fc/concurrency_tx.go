@@ -16,6 +16,7 @@ type concurrencyTx struct {
 	configUpdateVersion int64
 	pri                 wakePriority
 	checkSeq            int64
+	checkPending        bool // we took a check token that hasn't been resolved
 }
 
 func newConcurrencyTx(
@@ -45,14 +46,24 @@ func (ct *concurrencyTx) getSlotID() string {
 func (ct *concurrencyTx) check(cb ReadinessCallback) error {
 	var err error
 	ct.checkSeq, err = ct.cs.check(cb, ct.pri)
+	ct.checkPending = err == nil
 	return err
+}
+
+func (ct *concurrencyTx) resolveCheck() {
+	if ct.checkPending {
+		ct.checkPending = false
+		ct.cs.checkResolved()
+	}
 }
 
 func (ct *concurrencyTx) cancelCheck() {
 	ct.cs.cancelCheck(ct.checkSeq)
+	ct.resolveCheck()
 }
 
 func (ct *concurrencyTx) reserve(ctx context.Context) error {
+	defer ct.resolveCheck()
 	return ct.cs.reserve(ctx, ct.getSlotID(), ct.configUpdate, ct.configUpdateVersion)
 }
 
@@ -65,6 +76,7 @@ func (ct *concurrencyTx) cancelReserve(ctx context.Context) {
 }
 
 func (ct *concurrencyTx) close() {
+	ct.resolveCheck()
 	ct.cs.unpin()
 }
 

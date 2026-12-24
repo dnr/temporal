@@ -64,6 +64,12 @@ type concurrencyState struct {
 	// optimistic initial value). knownAt is when (in elapsedSeconds).
 	known   bool
 	knownAt int32
+
+	// inflight is the number of check tokens taken that haven't been resolved by a Reserve
+	// response (or canceled) yet. While there are any, we don't call Wait: the concurrency
+	// service hasn't seen those reserves yet, so Wait would return right away with the same
+	// slots we already handed out, and we'd churn through Check and failed Reserves.
+	inflight int32
 }
 
 func (r *Readiness) getConcurrencyLimiter(nsID namespace.ID, key string) *concurrencyState {
@@ -105,10 +111,20 @@ func (cs *concurrencyState) check(cb ReadinessCallback, pri wakePriority) (token
 		cs.rs.removeEdgeLocked(cs, cb)
 		// take one check token
 		cs.tokens--
+		cs.inflight++
 		tokensSeq = cs.tokensSeq
 		return nil
 	})
 	return
+}
+
+// checkResolved is called once for each successful check, when the reserve for it has gotten a
+// response, or the check was canceled, or the tx was closed.
+func (cs *concurrencyState) checkResolved() {
+	_ = cs.rs.update(cs, notifyAsync, func() error {
+		cs.inflight--
+		return nil
+	})
 }
 
 func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
@@ -302,7 +318,9 @@ func (cs *concurrencyState) syncLocked(rsu *readinessSyncUpdate) {
 	// that after it wakes up and calls check.
 	rsu.wake(int(cs.tokens))
 
-	haveWaiters := len(rsu.waiters) > 0
+	// Don't Wait while reserves for check tokens we handed out are in flight (see inflight).
+	// When they resolve, we'll get here again.
+	haveWaiters := len(rsu.waiters) > 0 && cs.inflight == 0
 
 	// if we have an outstanding call but wake priority decreased, cancel it and start a new one
 	if cs.goroCancel != nil && haveWaiters && betterWakePriority(rsu.waiters[0].pri, cs.waiterWakePriority) {

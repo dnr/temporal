@@ -761,18 +761,23 @@ func (d *matcherData) findAndWakeMatches() {
 }
 
 // called from flow control; implements fc.ReadinessCallback
-func (d *matcherData) OnReady(key fc.LimiterKey, num int) {
+func (d *matcherData) OnReady(key fc.LimiterKey, num int) bool {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if d.stopped {
-		return
+		return false
 	}
 	d.tasks.unblock(key, num)
 	d.findAndWakeMatches()
+	// If tasks are still blocked on this limiter, ask readiness to keep us registered. If the
+	// num tasks we unblocked all passed Check, nothing else would re-register us, and the rest
+	// would never be woken.
+	tree := d.tasks.blocked[key]
+	return tree != nil && tree.Len() > 0
 }
 
 func (d *matcherData) reconsiderForward() {
-	d.OnReady(fc.LimiterKey{}, 0)
+	_ = d.OnReady(fc.LimiterKey{}, 0)
 }
 
 func (d *matcherData) FinishMatchAfterPollForward(poller *waitingPoller, task *internalTask) {
