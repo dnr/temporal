@@ -28,7 +28,7 @@ const (
 	// How long cached state from the server is considered fresh enough to answer a status
 	// query without calling the server again.
 	// TODO(fcidx): make configurable
-	concurrencyStatusFreshness = 5 * time.Second
+	concurrencyStatusFreshness = time.Second
 	// Tokens to report for a limiter that doesn't exist on the server yet. Such limiters are
 	// created with an effectively unlimited limit.
 	nonexistentLimiterTokens = 1000
@@ -262,7 +262,10 @@ func (r *Readiness) CachedConcurrencyStatus(nsID namespace.ID, key string) (toke
 		// A Wait call is running, so our state is as up to date as it can be.
 		return cs.tokens, true
 	}
-	if cs.known {
+	// Without a Wait running, we don't hear about releases, so zero tokens may be stale even if
+	// recent: tasks complete quickly. Only trust a recent positive count.
+	// TODO(fcidx): found by the demo; maybe track releases another way.
+	if cs.known && cs.tokens > 0 {
 		age := time.Duration(r.elapsedSeconds(r.timeSource.Now())-cs.knownAt) * time.Second
 		if age < concurrencyStatusFreshness {
 			return cs.tokens, true
