@@ -3,6 +3,7 @@ package fc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"go.temporal.io/api/serviceerror"
@@ -12,6 +13,7 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
@@ -387,7 +389,9 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 			_ = util.InterruptibleSleep(ctx, retrier.NextBackOff(nil))
 			continue
 		}
+		fcdemo.Emit("fc_wait_start", "key", req.Key, "gen", req.Generation, "want", req.RequestedWakeTokens, "pri", req.WakePriority)
 		res, err := cs.rs.r.concurrencyServiceClient.Wait(ctx, req)
+		fcdemo.Emit("fc_wait", "key", req.Key, "gen", res.GetGeneration(), "tokens", res.GetWakeTokens(), "err", fmt.Sprint(err))
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			// If the limiter doesn't exist yet, we'll get NotFound. Treat that as if we got
 			// one token, so we'll allow a task through Check to Reserve, which will create it.

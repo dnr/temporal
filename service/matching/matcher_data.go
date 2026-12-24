@@ -9,6 +9,7 @@ import (
 	"github.com/tidwall/btree"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/softassert"
@@ -240,6 +241,7 @@ func (b *taskBTree) moveToBlockedInScan(task *internalTask, idx int8) btree.Acti
 	}
 	task.blockedIdx = idx
 	tree.Set(task)
+	traceTask("block", task, "key", key.Key)
 	// Only count tasks blocked by per-task limiters: those are the ones that discovery can find
 	// alternatives to. If a whole-queue limiter is blocked, discovery won't help.
 	setCountedBlocked(task, task.limiters[idx].Source == fc.LimiterSourceTask)
@@ -268,6 +270,7 @@ func (b *taskBTree) unblock(key fc.LimiterKey, num int) {
 		task.blockedIdx = -1
 		setCountedBlocked(task, false)
 		b.eligible.Set(task)
+		traceTask("unblock", task)
 	}
 	if tree.Len() == 0 {
 		delete(b.blocked, key)
@@ -280,6 +283,7 @@ func (b *taskBTree) unblockAll() {
 			task.blockedIdx = -1
 			setCountedBlocked(task, false)
 			b.eligible.Set(task)
+			traceTask("unblock", task)
 			return true
 		})
 		tree.Clear()
@@ -746,6 +750,9 @@ func (d *matcherData) findAndWakeMatches() {
 		// ready to signal match
 		d.tasks.Remove(task)
 		d.pollers.Remove(poller)
+		if !task.isPollForwarder() && poller.taskForwarderType == 0 {
+			traceTask("match", task)
+		}
 
 		res := &matchResult{task: task, poller: poller}
 		task.wake(d.logger, res)
@@ -766,6 +773,9 @@ func (d *matcherData) OnReady(key fc.LimiterKey, num int) bool {
 	defer d.lock.Unlock()
 	if d.stopped {
 		return false
+	}
+	if key.Key != "" {
+		fcdemo.Emit("fc_onready", "key", key.Key, "num", num)
 	}
 	d.tasks.unblock(key, num)
 	d.findAndWakeMatches()

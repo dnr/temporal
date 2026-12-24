@@ -16,6 +16,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/future"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -323,6 +324,10 @@ func (c *priBacklogManagerImpl) discover(ctx context.Context, req backlogdriver.
 		return result{}, err
 	}
 
+	if fcdemo.Enabled() && fcdemo.TracedQueue(c.queueKey().PersistenceName()) {
+		fcdemo.Emit("discover", "sq", req.Subqueue, "page", req.PageSize, "found", found,
+			"coverage", coverage.String(), "ms", time.Since(start).Milliseconds())
+	}
 	metrics.TaskDiscoverySearches.With(c.metricsHandler).Record(1, metrics.OutcomeTag(coverage.String()))
 	metrics.TaskDiscoveryTasksFound.With(c.metricsHandler).Record(int64(found))
 	// Loaded tasks changed

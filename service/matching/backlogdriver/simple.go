@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/persistence"
 )
 
@@ -86,6 +87,10 @@ func (d *simpleDriver) Run(ctx context.Context, b Backlog) {
 		snap := b.Snapshot()
 		if !snap.DiscoverySupported {
 			return
+		}
+		if fcdemo.DiscoveryDisabled() {
+			// TODO(fcidx): demo hack
+			continue
 		}
 		sq, ok := d.pick(snap, time.Now())
 		if !ok {

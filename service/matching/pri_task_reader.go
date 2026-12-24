@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -165,6 +166,7 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 		// trying the same task immediately. maybe also: after a few attempts on the same task,
 		// let it get cycled to the end of the queue, in case there's some task/wf-specific
 		// thing.
+		traceTask("requeue", task)
 		tr.addTaskToMatcher(task)
 		return
 	}
@@ -186,12 +188,16 @@ func (tr *priTaskReader) completeTask(task *internalTask, res taskResponse) {
 	if _, ok := tr.nonHead.Delete(task.event.TaskId); ok {
 		// Completed a non-head task. It doesn't affect ack level, but it does reduce the
 		// backlog count.
+		traceTask("done", task, "nonhead", true)
+		tr.traceLevelsLocked()
 		tr.backlogMgr.db.updateAckLevelAndBacklogStats(tr.subqueue, tr.ackLevel, -1, tr.backlogAge.oldestTime())
 		tr.backlogMgr.signalDriver()
 		return
 	}
 
 	numAcked := tr.ackTaskLocked(task.event.TaskId)
+	traceTask("done", task, "nonhead", false)
+	tr.traceLevelsLocked()
 
 	tr.maybeGCLocked()
 
@@ -334,6 +340,8 @@ func (tr *priTaskReader) processTaskBatch(tasks []*persistencespb.AllocatedTaskI
 
 	tr.absorbNonHeadLocked()
 	tr.recordNewTasksLocked(tasks)
+	traceTasks("load", tasks, "src", "head", "via", "read")
+	tr.traceLevelsLocked()
 
 	tr.lock.Unlock()
 
@@ -497,6 +505,8 @@ func (tr *priTaskReader) signalNewTasks(resp subqueueCreateTasksResponse) {
 
 	tr.absorbNonHeadLocked()
 	tr.recordNewTasksLocked(resp.tasks)
+	traceTasks("load", resp.tasks, "src", "head", "via", "write")
+	tr.traceLevelsLocked()
 
 	tr.lock.Unlock()
 
@@ -555,6 +565,8 @@ func (tr *priTaskReader) discover(
 	tr.lock.Lock()
 	tasks := slices.DeleteFunc(res.Tasks, tr.shouldDropDiscoveredTaskLocked)
 	tr.recordNonHeadTasksLocked(tasks)
+	traceTasks("load", tasks, "src", "nonhead", "via", "search")
+	tr.traceLevelsLocked()
 	tr.lock.Unlock()
 
 	tr.addNewTasks(tasks)
@@ -594,6 +606,9 @@ func (tr *priTaskReader) absorbNonHeadLocked() {
 		tr.nonHead.PopMin()
 		tr.outstandingTasks.Set(id, false)
 		tr.loadedTasks++
+		if tr.demoTraced() {
+			fcdemo.Emit("absorb", "id", id)
+		}
 	}
 }
 
@@ -709,6 +724,7 @@ func (tr *priTaskReader) setReadLevelAfterGap(newReadLevel int64) {
 		return
 	}
 	tr.readLevel = newReadLevel
+	tr.traceLevelsLocked()
 	// There shouldn't be any loaded non-head tasks in the gap (the read would have returned
 	// them), but be defensive.
 	tr.absorbNonHeadLocked()

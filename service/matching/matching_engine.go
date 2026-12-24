@@ -45,6 +45,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/contextutil"
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -1065,11 +1066,20 @@ func (e *matchingEngineImpl) AddActivityTask(
 		span.SetAttributes(attribute.String(telemetry.WorkerTaskIDKey, workerTaskID))
 	}
 
-	return pm.AddTask(ctx, addTaskParams{
+	demoKey := ""
+	if fcdemo.Enabled() && len(taskInfo.Limiters) > 0 && addRequest.ForwardInfo == nil {
+		demoKey = fcdemo.TaskKey(taskInfo.WorkflowId, taskInfo.ScheduledEventId)
+		fcdemo.Emit("add", "k", demoKey, "lim", fcdemo.LimiterKeys(taskInfo.Limiters))
+	}
+	buildID, syncMatch, err := pm.AddTask(ctx, addTaskParams{
 		taskInfo:         taskInfo,
 		forwardInfo:      addRequest.ForwardInfo,
 		sessionDirective: addRequest.GetSessionDirective(),
 	})
+	if demoKey != "" {
+		fcdemo.Emit("added", "k", demoKey, "sync", syncMatch, "err", err != nil)
+	}
+	return buildID, syncMatch, err
 }
 
 func (e *matchingEngineImpl) GrantEagerDispatch(

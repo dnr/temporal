@@ -11,6 +11,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/common/fcdemo"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
@@ -59,12 +60,17 @@ func (r *Readiness) makeLimiterTx(nsID namespace.ID, task fcTask, lim Limiter) l
 
 		// if config is missing or wrong type, just leave it out
 		var config *taskqueuepb.ConcurrencyLimit
+		configVersion := lim.ConfigVersion
 		if p, ok := lim.Config.(*taskqueuepb.ConcurrencyLimit); ok {
 			config = p
 		}
+		// TODO(fcidx): demo hack: limits for per-task limiters
+		if demoConfig, demoVersion := fcdemo.ConcurrencyConfig(lim.Key); demoConfig != nil {
+			config, configVersion = demoConfig, demoVersion
+		}
 		pri := makeWakePriority(task.PriorityAndAge())
 
-		return newConcurrencyTx(cs, config, lim.ConfigVersion, pri)
+		return newConcurrencyTx(cs, config, configVersion, pri)
 
 	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
 		lls := r.getLocalLimiter(nsID, lim.Key)
