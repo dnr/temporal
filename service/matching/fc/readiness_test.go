@@ -52,7 +52,7 @@ type testCallback struct {
 	onReady func()
 }
 
-func (cb *testCallback) OnReady() {
+func (cb *testCallback) OnReady(LimiterKey, int) {
 	if cb.onReady != nil {
 		cb.onReady()
 	}

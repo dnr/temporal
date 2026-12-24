@@ -80,7 +80,7 @@ func TestConcurrencyWaitWakesHighestPriority(t *testing.T) {
 
 		retry := r.NewTx(testNsID, newConcurrencyTestTask(), high)
 		defer retry.Close()
-		require.NoError(t, retry.Check())
+		require.NoError(t, txCheckErr(retry.Check()))
 		require.Zero(t, getTokens(r))
 	})
 }
@@ -157,12 +157,12 @@ func TestConcurrencyWaitNotFoundAllowsReserve(t *testing.T) {
 		ready := make(chan struct{}, 1)
 		cb := &testCallback{onReady: func() { ready <- struct{}{} }}
 		task := newConcurrencyTestTask()
-		require.ErrorIs(t, r.NewTx(testNsID, task, cb).Check(), ErrConcurrencyBlocked)
+		require.ErrorIs(t, txCheckErr(r.NewTx(testNsID, task, cb).Check()), ErrConcurrencyBlocked)
 		await.Rcv(t, ready)
 
 		retry := r.NewTx(testNsID, task, cb)
 		defer retry.Close()
-		require.NoError(t, retry.Check())
+		require.NoError(t, txCheckErr(retry.Check()))
 		require.Zero(t, getTokens(r))
 		require.NoError(t, retry.Reserve(t.Context()))
 	})

@@ -46,7 +46,7 @@ func TestTransactionPins(t *testing.T) {
 			requirePins(t, lim, 1)
 			lim.rs.cleanup(1000, r.gcParameters())
 			require.Len(t, lim.rs.localLimiters, 1)
-			require.NoError(t, tx.Check())
+			require.NoError(t, txCheckErr(tx.Check()))
 			switch name {
 			case "rollback":
 				tx.Rollback(context.Background())
@@ -60,7 +60,7 @@ func TestTransactionPins(t *testing.T) {
 			tx.Close()
 			tx.Rollback(context.Background())
 			requirePins(t, lim, 0)
-			require.ErrorIs(t, tx.Check(), errInvalidTxState)
+			require.ErrorIs(t, txCheckErr(tx.Check()), errInvalidTxState)
 			ts.Advance(time.Nanosecond)
 			lim.rs.cleanup(1000, r.gcParameters())
 			require.Empty(t, lim.rs.localLimiters)
@@ -79,7 +79,7 @@ func TestFailedCheckReleasesAllTransactionPins(t *testing.T) {
 		{limiterTx: newLocalLimiterTx(first, simplelimiter.MakeParams(0, 0), 0)},
 		{limiterTx: newLocalLimiterTx(second, simplelimiter.NoLimit(), 0)},
 	}}
-	require.ErrorIs(t, tx.Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(tx.Check()), ErrLocalLimiterBlocked)
 	requirePins(t, first, 1) // timer
 	requirePins(t, second, 0)
 	r.CancelAllCallbacks(ns, cb)

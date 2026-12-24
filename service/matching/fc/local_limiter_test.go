@@ -23,7 +23,7 @@ func TestCheckWithoutCallbackRollsBackWithoutRegisteringWaiters(t *testing.T) {
 	second.Key = "second"
 	task.limiters = append(task.limiters, second)
 	tx := r.NewTx(localLimiterTestNamespace, task, nil)
-	require.ErrorIs(t, tx.Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(tx.Check()), ErrLocalLimiterBlocked)
 	require.True(t, tx.closed)
 	rs := r.getShard(localLimiterTestNamespace)
 	func() {
@@ -36,7 +36,7 @@ func TestCheckWithoutCallbackRollsBackWithoutRegisteringWaiters(t *testing.T) {
 	// The first limiter's token must have been returned when the second blocked.
 	task.limiters = task.limiters[:1]
 	tx = r.NewTx(localLimiterTestNamespace, task, nil)
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	tx.Close()
 }
 
@@ -52,10 +52,10 @@ func TestLocalLimiterWakesOneWaiterPerInterval(t *testing.T) {
 		lowReady := &testCallback{onReady: func() { notifications <- "low" }}
 
 		tx := r.NewTx(localLimiterTestNamespace, high, nil)
-		require.NoError(t, tx.Check())
+		require.NoError(t, txCheckErr(tx.Check()))
 		tx.Close()
-		require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, low, lowReady).Check(), ErrLocalLimiterBlocked)
-		require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, high, highReady).Check(), ErrLocalLimiterBlocked)
+		require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, low, lowReady).Check()), ErrLocalLimiterBlocked)
+		require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, high, highReady).Check()), ErrLocalLimiterBlocked)
 
 		ts.Advance(time.Second - time.Nanosecond)
 		synctest.Wait()
@@ -67,7 +67,7 @@ func TestLocalLimiterWakesOneWaiterPerInterval(t *testing.T) {
 
 		// Waking a waiter does not spend its token. The fresh Check spends it.
 		tx = r.NewTx(localLimiterTestNamespace, high, highReady)
-		require.NoError(t, tx.Check())
+		require.NoError(t, txCheckErr(tx.Check()))
 		tx.Close()
 		ts.Advance(time.Second)
 		synctest.Wait()
@@ -82,11 +82,11 @@ func TestLocalLimiterCancelLastWaiterStopsTimer(t *testing.T) {
 		r, ts := newLocalLimiterTestReadiness(t)
 		task := newLocalLimiterTestTask(1)
 		tx := r.NewTx(localLimiterTestNamespace, task, nil)
-		require.NoError(t, tx.Check())
+		require.NoError(t, txCheckErr(tx.Check()))
 		tx.Close()
 		notifications := make(chan struct{}, 1)
 		cb := &testCallback{onReady: func() { notifications <- struct{}{} }}
-		require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, task, cb).Check(), ErrLocalLimiterBlocked)
+		require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, task, cb).Check()), ErrLocalLimiterBlocked)
 		require.Positive(t, ts.NumTimers())
 
 		r.CancelAllCallbacks(localLimiterTestNamespace, cb)
@@ -102,7 +102,7 @@ func TestLocalLimiterStopCancelsPendingTimers(t *testing.T) {
 	t.Parallel()
 	r, ts := newLocalLimiterTestReadiness(t)
 	task := newLocalLimiterTestTask(0)
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, task, &testCallback{}).Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, task, &testCallback{}).Check()), ErrLocalLimiterBlocked)
 	require.Positive(t, ts.NumTimers())
 
 	r.Stop()
@@ -116,13 +116,13 @@ func TestLocalLimiterRollbackWakesWaiter(t *testing.T) {
 	notifications := make(chan struct{}, 1)
 	cb := &testCallback{onReady: func() { notifications <- struct{}{} }}
 	tx := r.NewTx(localLimiterTestNamespace, task, nil)
-	require.NoError(t, tx.Check())
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, task, cb).Check(), ErrLocalLimiterBlocked)
+	require.NoError(t, txCheckErr(tx.Check()))
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, task, cb).Check()), ErrLocalLimiterBlocked)
 
 	tx.Rollback(t.Context())
 	await.Rcv(t, notifications)
 	retry := r.NewTx(localLimiterTestNamespace, task, cb)
-	require.NoError(t, retry.Check())
+	require.NoError(t, txCheckErr(retry.Check()))
 	retry.Close()
 }
 
@@ -131,16 +131,16 @@ func TestLocalLimiterCommitKeepsOneTokenConsumed(t *testing.T) {
 	r, ts := newLocalLimiterTestReadiness(t)
 	task := newLocalLimiterTestTask(1)
 	tx := r.NewTx(localLimiterTestNamespace, task, nil)
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.NoError(t, tx.Reserve(t.Context()))
 	require.NoError(t, tx.Commit(t.Context()))
 	tx.Close()
 
 	ts.Advance(time.Second - time.Nanosecond)
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, task, nil).Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, task, nil).Check()), ErrLocalLimiterBlocked)
 	ts.Advance(time.Nanosecond)
 	retry := r.NewTx(localLimiterTestNamespace, task, nil)
-	require.NoError(t, retry.Check())
+	require.NoError(t, txCheckErr(retry.Check()))
 	retry.Close()
 }
 
@@ -158,7 +158,7 @@ func TestLocalLimiterIncreaseFromOnePerDayReschedulesWaiter(t *testing.T) {
 		r, ts := newLocalLimiterTestReadiness(t)
 		slow := newLocalLimiterTestTask(1.0 / (24 * time.Hour).Seconds())
 		tx := r.NewTx(localLimiterTestNamespace, slow, nil)
-		require.NoError(t, tx.Check())
+		require.NoError(t, txCheckErr(tx.Check()))
 		tx.Close()
 		checkLocalLimiterRateIncrease(t, r, ts, slow)
 	})
@@ -168,12 +168,12 @@ func checkLocalLimiterRateIncrease(t *testing.T, r *Readiness, ts *clock.EventTi
 	t.Helper()
 	notifications := make(chan struct{}, 1)
 	cb := &testCallback{onReady: func() { notifications <- struct{}{} }}
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, slow, cb).Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, slow, cb).Check()), ErrLocalLimiterBlocked)
 
 	// A fresh Check installs the new rate. It clips existing debt to one interval and leaves
 	// the original waiter registered.
 	fast := newLocalLimiterTestTask(1)
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, fast, nil).Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, fast, nil).Check()), ErrLocalLimiterBlocked)
 	ts.Advance(time.Second - time.Nanosecond)
 	synctest.Wait()
 	require.Empty(t, notifications)
@@ -182,7 +182,7 @@ func checkLocalLimiterRateIncrease(t *testing.T, r *Readiness, ts *clock.EventTi
 	require.Len(t, notifications, 1)
 	await.Rcv(t, notifications)
 	retry := r.NewTx(localLimiterTestNamespace, fast, cb)
-	require.NoError(t, retry.Check())
+	require.NoError(t, txCheckErr(retry.Check()))
 	retry.Close()
 }
 
@@ -190,21 +190,21 @@ func TestLocalLimiterDecreasePreservesDebt(t *testing.T) {
 	t.Parallel()
 	r, ts := newLocalLimiterTestReadiness(t)
 	tx := r.NewTx(localLimiterTestNamespace, newLocalLimiterTestTask(1), nil)
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	tx.Close()
 
 	slow := newLocalLimiterTestTask(0.5)
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, slow, nil).Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, slow, nil).Check()), ErrLocalLimiterBlocked)
 	ts.Advance(time.Second)
 	tx = r.NewTx(localLimiterTestNamespace, slow, nil)
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	tx.Close()
 
 	ts.Advance(time.Second)
-	require.ErrorIs(t, r.NewTx(localLimiterTestNamespace, slow, nil).Check(), ErrLocalLimiterBlocked)
+	require.ErrorIs(t, txCheckErr(r.NewTx(localLimiterTestNamespace, slow, nil).Check()), ErrLocalLimiterBlocked)
 	ts.Advance(time.Second)
 	tx = r.NewTx(localLimiterTestNamespace, slow, nil)
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	tx.Close()
 }
 

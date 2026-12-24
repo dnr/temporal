@@ -63,7 +63,7 @@ func expectReserves(ctx context.Context, limiters []*MocklimiterTx) {
 func TestNilTx(t *testing.T) {
 	t.Parallel()
 	var tx *Tx
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.NoError(t, tx.SkipCheck())
 	require.NoError(t, tx.Reserve(t.Context()))
 	require.NoError(t, tx.Commit(t.Context()))
@@ -79,7 +79,7 @@ func (s *txSuite) TestSuccessfulTransaction() {
 	tx.cb = cb
 
 	expectChecks(gomock.Cond(func(got ReadinessCallback) bool { return got == cb }), limiters)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 	expectReserves(ctx, limiters)
 	s.NoError(tx.Reserve(ctx))
 	for _, limiter := range limiters {
@@ -114,7 +114,7 @@ func (s *txSuite) TestCheckFailureRefundsOnlyEarlierChecks() {
 				limiter.EXPECT().close().After(cleanup)
 			}
 
-			s.ErrorIs(tx.Check(), checkErr)
+			s.ErrorIs(txCheckErr(tx.Check()), checkErr)
 		})
 	}
 }
@@ -125,7 +125,7 @@ func (s *txSuite) TestReserveFailureCancelsOnlyEarlierReservations() {
 			ctx := s.Context()
 			tx, limiters := s.newTx(3)
 			expectChecks(nil, limiters)
-			s.NoError(tx.Check())
+			s.NoError(txCheckErr(tx.Check()))
 
 			reserveErr := errors.New("reserve blocked")
 			reserves := make([]any, 0, failAt+1)
@@ -159,7 +159,7 @@ func (s *txSuite) TestCommitRunsConcurrentlyAndJoinsErrors() {
 	release := make(chan struct{})
 
 	expectChecks(nil, limiters)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 	expectReserves(ctx, limiters)
 	s.NoError(tx.Reserve(ctx))
 	for i, err := range []error{firstErr, nil, lastErr} {
@@ -193,7 +193,7 @@ func (s *txSuite) TestCommitRunsConcurrentlyAndJoinsErrors() {
 func (s *txSuite) TestRollbackAfterCheck() {
 	tx, limiters := s.newTx(2)
 	expectChecks(nil, limiters)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 
 	for _, limiter := range limiters {
 		canceled := limiter.EXPECT().cancelCheck()
@@ -208,7 +208,7 @@ func (s *txSuite) TestRollbackAfterReserve() {
 	ctx := s.Context()
 	tx, limiters := s.newTx(2)
 	expectChecks(nil, limiters)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 	expectReserves(ctx, limiters)
 	s.NoError(tx.Reserve(ctx))
 
@@ -223,11 +223,11 @@ func (s *txSuite) TestCloseAfterCheckKeepsConsumptionAndRejectsMoreWork() {
 	tx, limiters := s.newTx(1)
 	l := limiters[0]
 	l.EXPECT().check(nil).Return(nil)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 
 	l.EXPECT().close()
 	tx.Close()
-	s.ErrorIs(tx.Check(), errInvalidTxState)
+	s.ErrorIs(txCheckErr(tx.Check()), errInvalidTxState)
 	s.ErrorIs(tx.SkipCheck(), errInvalidTxState)
 	s.ErrorIs(tx.Reserve(s.Context()), errInvalidTxState)
 	s.ErrorIs(tx.Commit(s.Context()), errInvalidTxState)
@@ -247,7 +247,7 @@ func (s *txSuite) TestCommitValidatesAllEntriesBeforeStarting() {
 	ctx := s.Context()
 	tx, limiters := s.newTx(2)
 	expectChecks(nil, limiters)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 	// Only the first entry has a reservation. Commit must validate both before making any RPC.
 	tx.limiters[0].state = txStateReserved
 
@@ -262,10 +262,10 @@ func (s *txSuite) TestCheckTwiceRollsBack() {
 	tx, limiters := s.newTx(1)
 	l := limiters[0]
 	l.EXPECT().check(nil).Return(nil)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 	gomock.InOrder(l.EXPECT().cancelCheck(), l.EXPECT().close())
 
-	s.ErrorIs(tx.Check(), errInvalidTxState)
+	s.ErrorIs(txCheckErr(tx.Check()), errInvalidTxState)
 }
 
 func (s *txSuite) TestReserveTwiceRollsBack() {
@@ -273,7 +273,7 @@ func (s *txSuite) TestReserveTwiceRollsBack() {
 	tx, limiters := s.newTx(1)
 	l := limiters[0]
 	l.EXPECT().check(nil).Return(nil)
-	s.NoError(tx.Check())
+	s.NoError(txCheckErr(tx.Check()))
 	l.EXPECT().reserve(ctx).Return(nil)
 	s.NoError(tx.Reserve(ctx))
 	gomock.InOrder(l.EXPECT().cancelReserve(ctx), l.EXPECT().cancelCheck(), l.EXPECT().close())
@@ -424,7 +424,7 @@ func TestHints_OnlyForForwardedTasks(t *testing.T) {
 	}))
 
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.NoError(t, tx.Reserve(context.Background()))
 	require.NoError(t, tx.Commit(context.Background()))
 	tx.Close()
@@ -447,7 +447,7 @@ func TestApplyHints_SupersedesCheckToken(t *testing.T) {
 	setTokens(r, 1, 5)
 
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.Equal(t, int32(4), getTokens(r))
 
 	// forwarded, parent found no slots
@@ -477,7 +477,7 @@ func TestApplyHints_StaleGenerationIgnored(t *testing.T) {
 	setTokens(r, 3, 5)
 
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.Equal(t, int32(4), getTokens(r))
 
 	tx.ApplyHints([]*taskqueuespb.LimiterHint{concurrencyHint(2, 0)})
@@ -486,3 +486,6 @@ func TestApplyHints_StaleGenerationIgnored(t *testing.T) {
 	tx.Rollback(context.Background())
 	require.Equal(t, int32(5), getTokens(r))
 }
+
+// txCheckErr drops the blocked index from Tx.Check's results.
+func txCheckErr(_ int8, err error) error { return err }

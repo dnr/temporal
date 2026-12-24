@@ -65,7 +65,7 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
 	defer tx.Close()
 	require.EqualValues(t, 1, getTokens(r))
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.Empty(t, batches)
 
 	err := tx.Reserve(t.Context())
@@ -126,8 +126,8 @@ func TestConcurrencyBatchedReserveAppliesHintOnce(t *testing.T) {
 		blocked := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
 		defer allowed.Close()
 		defer blocked.Close()
-		require.NoError(t, allowed.Check())
-		require.NoError(t, blocked.Check())
+		require.NoError(t, txCheckErr(allowed.Check()))
+		require.NoError(t, txCheckErr(blocked.Check()))
 		allowedSlot = allowed.LimiterRefs()[0].GetSlotId()
 		blockedSlot := blocked.LimiterRefs()[0].GetSlotId()
 
@@ -179,7 +179,7 @@ func checkedConcurrencyTx(t *testing.T) (*Readiness, *Tx) {
 	t.Cleanup(r.Stop)
 	setTokens(r, 1, 1)
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
-	require.NoError(t, tx.Check())
+	require.NoError(t, txCheckErr(tx.Check()))
 	require.Zero(t, getTokens(r))
 	return r, tx
 }
@@ -218,7 +218,7 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 		defer tx.Close()
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		require.NoError(t, tx.Check())
+		require.NoError(t, txCheckErr(tx.Check()))
 		require.NoError(t, tx.Reserve(ctx))
 		require.NotEmpty(t, reservedSlot)
 		refs := tx.LimiterRefs()
