@@ -59,6 +59,7 @@ func (c *clientImpl) doAddActivityTask(
 			Priority:               request.Priority,
 			ComponentRef:           request.ComponentRef,
 			SessionDirective:       request.SessionDirective,
+			Limiters:               request.Limiters,
 		}
 
 		targetPartition, estimatedTasksAllPartitions := c.loadBalancer.PickWritePartition(p.TaskQueue(), pc)

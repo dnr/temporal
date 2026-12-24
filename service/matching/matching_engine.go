@@ -1051,6 +1051,7 @@ func (e *matchingEngineImpl) AddActivityTask(
 		Priority:         addRequest.Priority,
 		ComponentRef:     addRequest.ComponentRef,
 		SessionDirective: addRequest.GetSessionDirective(),
+		Limiters:         addRequest.GetLimiters(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {

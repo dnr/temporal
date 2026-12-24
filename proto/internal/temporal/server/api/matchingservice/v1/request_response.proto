@@ -200,6 +200,8 @@ message AddActivityTaskRequest {
   bytes component_ref = 14;
   // Session placement associated with this task, if any.
   temporal.server.api.taskqueue.v1.TaskSessionDirective session_directive = 15;
+  // Per-task flow control limiters to attach to this task.
+  repeated temporal.server.api.taskqueue.v1.LimiterRef limiters = 16;
 }
 
 message AddActivityTaskResponse {
